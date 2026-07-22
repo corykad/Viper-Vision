@@ -9,6 +9,8 @@ from .control import ControlApi, ControlState
 from .events import EventProcessor
 from .ha import HomeAssistantClient
 from .health_server import HealthServer
+from .live import doorbell_live_events, gemini_true_live_doorbell_events
+from .status import build_status_snapshot
 
 
 LOGGER = logging.getLogger("viper_core")
@@ -28,6 +30,13 @@ REQUIRED_ENTITY_IDS = [
 ]
 
 
+def _query_value(query, key, default):
+    values = query.get(key) if isinstance(query, dict) else None
+    if isinstance(values, list) and values:
+        return values[-1]
+    return default
+
+
 def main():
     config = load_config()
     configure_logging(config.log_level)
@@ -38,11 +47,12 @@ def main():
     state = {
         "ok": False,
         "service": "Viper Core",
-        "version": "0.1.21",
+        "version": "0.1.28",
         "config": config.public_dict(),
         "home_assistant": {"ok": False, "message": "No health check has run yet."},
         "dependencies": {"ok": False, "message": "No dependency check has run yet."},
         "devices": {"ok": False, "message": "No device status refresh has run yet.", "heat_pumps": [], "airflow": [], "vacuum": {}, "refrigerator": {}},
+        "ha_status": {},
         "recent_events": events.recent_events,
     }
 
@@ -50,9 +60,22 @@ def main():
         state["recent_events"] = list(events.recent_events)
         state["control"] = control_state.public_state()
         state["runtime"] = {"ffmpeg": shutil.which("ffmpeg") or ""}
+        state["ha_status"] = build_status_snapshot(client, state, control_state)
         return dict(state)
 
-    server = HealthServer("0.0.0.0", 8099, current_state, events.handle, control_api)
+    def live_handler(door, query):
+        seconds = _query_value(query, "seconds", 30)
+        chunk_seconds = _query_value(query, "chunk_seconds", 3)
+        speak = str(_query_value(query, "speak", "false")).strip().lower() in {"1", "true", "yes", "on"}
+        all_speakers = str(_query_value(query, "all_speakers", "false")).strip().lower() in {"1", "true", "yes", "on"}
+        force_confirmation = str(_query_value(query, "force_confirmation", "false")).strip().lower() in {"1", "true", "yes", "on"}
+        mode = str(_query_value(query, "mode", "rolling")).strip().lower()
+        session_id = str(_query_value(query, "session_id", "") or "").strip()
+        if mode == "gemini_true_live":
+            return gemini_true_live_doorbell_events(config, client, control_state, events.handle, door, seconds, speak, all_speakers, force_confirmation, session_id=session_id)
+        return doorbell_live_events(config, client, control_state, events.handle, door, seconds, chunk_seconds, speak)
+
+    server = HealthServer("0.0.0.0", 8099, current_state, events.handle, control_api, live_handler)
     server_thread = threading.Thread(target=server.serve_forever, name="health-server", daemon=True)
     server_thread.start()
 

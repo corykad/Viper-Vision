@@ -13,12 +13,16 @@ CHIME_EVENTS = [
 
 PAGES = [
     ("dashboard", "Dashboard"),
+    ("ha-status", "HA Status"),
     ("doorbells", "Doorbells"),
+    ("live-doorbell", "Live Console"),
     ("speakers", "Speakers"),
     ("chimes", "Chimes"),
     ("refrigerator", "Refrigerator"),
     ("heat-pumps", "Heat Pumps"),
     ("vacuum", "Vacuum"),
+    ("vacuum-controls", "Vacuum Controls"),
+    ("voice", "Voice"),
     ("settings", "Settings"),
     ("diagnostics", "Diagnostics"),
 ]
@@ -53,8 +57,17 @@ def render_page(state, page="dashboard"):
         ],
         "doorbells": [
             _section("Doorbell Status", [_doorbell_summary(settings)]),
-            _section("Doorbell Tests", [_doorbell_test_buttons()]),
             _section("Doorbell AI", [_doorbell_ai_form(settings)]),
+            _section("Doorbell Tests", [_doorbell_test_buttons(), _live_doorbell_panel(settings)]),
+        ],
+        "live-doorbell": [
+            _section("Live Doorbell Console", [_live_doorbell_panel(settings)]),
+        ],
+        "ha-status": [
+            _section("Home Assistant Status", [_ha_status_page(state)]),
+            _section("Speaker Health", [_speaker_health_table((state.get("ha_status") or {}).get("speakers") or [])]),
+            _section("Entity Health", [_entity_health_table((state.get("ha_status") or {}).get("entities") or {})]),
+            _section("Recent Issues", [_recent_issues_table((state.get("ha_status") or {}).get("recent_issues") or [])]),
         ],
         "speakers": [
             _section("Speakers", [_speaker_summary(speakers), _speaker_table(speakers), _add_speaker_form()]),
@@ -72,6 +85,21 @@ def render_page(state, page="dashboard"):
         ],
         "vacuum": [
             _section("Vacuum", [_vacuum_status(devices.get("vacuum") or {}, devices.get("vacuum_status") or {}), _vacuum_form()]),
+        ],
+        "vacuum-controls": [
+            _section("Advanced Vacuum Controls", [
+                _vacuum_status(devices.get("vacuum") or {}, devices.get("vacuum_status") or {}),
+                '<p id="vacuum_control_status" class="muted" role="status"></p>',
+                _vacuum_fan_speed_form(devices.get("vacuum") or {}, devices.get("vacuum_controls") or []),
+                _vacuum_dock_empty_mode_form(devices.get("vacuum_controls") or []),
+                _vacuum_dock_actions_form(),
+                _vacuum_room_clean_form(settings, control),
+                _vacuum_control_table(devices.get("vacuum_controls") or []),
+            ]),
+        ],
+        "voice": [
+            _section("Voice Behavior", [_voice_form(settings)]),
+            _section("Voice Test", [_voice_test_form()]),
         ],
         "settings": [
             _section("Settings", [_settings_form(settings)]),
@@ -107,6 +135,7 @@ def render_all_page_for_legacy_tests(state):
         + _post_button("ui/control/global_mute", "state", "false", "Unmute All")
         + "</div>",
     ])]
+    rows.append(_section("Home Assistant Status", [_ha_status_page(state)]))
     rows.append(_section("Speakers", [
         _speaker_table(speakers),
         _add_speaker_form(),
@@ -119,6 +148,8 @@ def render_all_page_for_legacy_tests(state):
     rows.append(_section("Doorbell AI", [_doorbell_ai_form(settings), _doorbell_test_buttons()]))
     rows.append(_section("Heat Pumps", [_heat_pump_status(devices.get("heat_pumps") or []), _airflow_status(devices.get("airflow") or []), _hvac_form()]))
     rows.append(_section("Vacuum", [_vacuum_status(devices.get("vacuum") or {}, devices.get("vacuum_status") or {}), _vacuum_form()]))
+    rows.append(_section("Advanced Vacuum Controls", ['<p id="vacuum_control_status" class="muted" role="status"></p>', _vacuum_fan_speed_form(devices.get("vacuum") or {}, devices.get("vacuum_controls") or []), _vacuum_dock_empty_mode_form(devices.get("vacuum_controls") or []), _vacuum_dock_actions_form(), _vacuum_room_clean_form(settings, control), _vacuum_control_table(devices.get("vacuum_controls") or [])]))
+    rows.append(_section("Voice Behavior", [_voice_form(settings), _voice_test_form()]))
     rows.append(_section("Refrigerator", [_refrigerator_status(devices.get("refrigerator") or {})]))
     rows.append(_section("Diagnostics", [_diagnostics(state)]))
     rows.append(_section("Tests", [
@@ -160,6 +191,15 @@ def _page_shell(body, current_page, title):
     .summary {{ display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }}
     .summary p {{ border: 1px solid #e5e8ec; border-radius: 6px; margin: 0; padding: 10px; }}
     .status-line {{ margin: 10px 0; font-weight: 650; }}
+    .room-grid {{ display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); max-width: 760px; }}
+    .room-option {{ border: 1px solid #d8dde3; border-radius: 6px; padding: 10px; margin: 0; font-weight: 650; }}
+    .room-option input {{ width: auto; margin-right: 8px; }}
+    .live-log {{ max-width: 760px; min-height: 180px; border: 1px solid #d8dde3; border-radius: 6px; padding: 10px; background: #fbfcfd; }}
+    .live-log p {{ margin: 0 0 8px; }}
+    .live-console {{ max-width: 760px; border: 1px solid #d8dde3; border-radius: 6px; padding: 12px; margin: 12px 0; background: #fbfcfd; }}
+    .live-console p {{ margin: 0 0 8px; }}
+    .inline-check {{ display: block; font-weight: 650; margin: 8px 0; }}
+    .inline-check input {{ width: auto; margin-right: 8px; }}
     .muted {{ color: #5b6470; }}
   </style>
 </head>
@@ -195,6 +235,53 @@ function viperUrl(path) {{
   }}
   return viperBasePath() + target;
 }}
+function updateVoiceEngineOptions() {{
+  const engine = document.querySelector('[name="tts_engine"]');
+  if (!engine) {{
+    return;
+  }}
+  for (const section of document.querySelectorAll('[data-tts-engine]')) {{
+    section.hidden = section.getAttribute('data-tts-engine') !== engine.value;
+  }}
+}}
+function updateDoorbellPromptOptions() {{
+  const style = document.querySelector('[name="ai_style_default"]');
+  const custom = document.querySelector('[data-ai-custom-default]');
+  if (!style || !custom) {{
+    return;
+  }}
+  custom.hidden = style.value !== 'custom';
+}}
+function updateDoorbellModeOptions() {{
+  const mode = document.querySelector('[name="doorbell_video_mode"]')?.value || 'fast';
+  const provider = document.querySelector('[name="ai_provider"]')?.value || 'gemini';
+  const liveMode = mode === 'live';
+  const smartMode = mode === 'smart';
+  for (const section of document.querySelectorAll('[data-doorbell-when]')) {{
+    const rule = section.getAttribute('data-doorbell-when') || '';
+    section.hidden = !rule.split(/\\s+/).includes(mode);
+  }}
+  for (const section of document.querySelectorAll('[data-provider-when]')) {{
+    const rule = section.getAttribute('data-provider-when') || '';
+    section.hidden = liveMode || !rule.split(/\\s+/).includes(provider);
+  }}
+  for (const section of document.querySelectorAll('[data-hide-when-live="true"]')) {{
+    section.hidden = liveMode;
+  }}
+  for (const section of document.querySelectorAll('[data-show-when-live="true"]')) {{
+    section.hidden = !liveMode;
+  }}
+  for (const section of document.querySelectorAll('[data-show-when-smart="true"]')) {{
+    section.hidden = !smartMode;
+  }}
+}}
+function updateLiveTestOptions() {{
+  const mode = document.getElementById('live_mode')?.value || 'gemini_true_live';
+  for (const section of document.querySelectorAll('[data-live-when]')) {{
+    const rule = section.getAttribute('data-live-when') || '';
+    section.hidden = !rule.split(/\\s+/).includes(mode);
+  }}
+}}
 async function postChimeTest(payload, status, button) {{
   if (status) {{
     status.textContent = 'Running test...';
@@ -225,6 +312,263 @@ async function postChimeTest(payload, status, button) {{
     }}
   }}
 }}
+let viperLiveSource = null;
+let viperAudioContext = null;
+let viperAudioCursor = 0;
+let viperLiveSessionId = '';
+let viperLiveDoor = 'front';
+let viperLivePollTimer = null;
+function viperSpeakBrowser(message) {{
+  if (!message || !('speechSynthesis' in window)) {{
+    return;
+  }}
+  const utterance = new SpeechSynthesisUtterance(message);
+  utterance.rate = 1.25;
+  window.speechSynthesis.speak(utterance);
+}}
+function playLivePcm(base64Audio, sampleRate) {{
+  if (!base64Audio) {{
+    return;
+  }}
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) {{
+    return;
+  }}
+  if (!viperAudioContext) {{
+    viperAudioContext = new AudioContextClass();
+  }}
+  const binary = atob(base64Audio);
+  const samples = new Int16Array(binary.length / 2);
+  for (let i = 0; i < samples.length; i++) {{
+    const low = binary.charCodeAt(i * 2);
+    const high = binary.charCodeAt(i * 2 + 1);
+    let value = (high << 8) | low;
+    if (value >= 0x8000) {{
+      value -= 0x10000;
+    }}
+    samples[i] = value;
+  }}
+  const rate = Number(sampleRate || 24000);
+  const buffer = viperAudioContext.createBuffer(1, samples.length, rate);
+  const channel = buffer.getChannelData(0);
+  for (let i = 0; i < samples.length; i++) {{
+    channel[i] = samples[i] / 32768;
+  }}
+  const source = viperAudioContext.createBufferSource();
+  source.buffer = buffer;
+  source.connect(viperAudioContext.destination);
+  const startAt = Math.max(viperAudioContext.currentTime, viperAudioCursor);
+  source.start(startAt);
+  viperAudioCursor = startAt + buffer.duration;
+}}
+function appendLiveLog(message) {{
+  const log = document.getElementById('live_doorbell_log');
+  if (!log) {{
+    return;
+  }}
+  const row = document.createElement('p');
+  row.textContent = message;
+  log.prepend(row);
+}}
+function setText(id, value) {{
+  const node = document.getElementById(id);
+  if (node) {{
+    node.textContent = value || '';
+  }}
+}}
+function setLink(id, url, label) {{
+  const node = document.getElementById(id);
+  if (!node) {{
+    return;
+  }}
+  if (url) {{
+    node.hidden = false;
+    node.href = url;
+    node.textContent = label || url;
+  }} else {{
+    node.hidden = true;
+    node.removeAttribute('href');
+    node.textContent = '';
+  }}
+}}
+async function refreshLiveSession() {{
+  if (!viperLiveSessionId) {{
+    return;
+  }}
+  try {{
+    const response = await fetch(viperUrl('api/live/session/' + encodeURIComponent(viperLiveSessionId)), {{cache: 'no-store'}});
+    const payload = await response.json();
+    if (!payload.ok || !payload.session) {{
+      return;
+    }}
+    const session = payload.session;
+    setText('live_session_id', session.id || viperLiveSessionId);
+    setText('live_session_state', session.status || '');
+    setText('live_frames_sent', String(session.video_frames_sent || 0));
+    setText('live_frames_discarded', String(session.video_frames_discarded || 0));
+    setText('live_visual_prompts', String(session.visual_prompts_sent || 0));
+    setText('live_raw_words', session.raw_transcript || 'No AI words yet.');
+    setText('live_final_words', session.message || 'No final transcript yet.');
+    setText('live_scene_change', session.scene_change || 'unknown');
+    setText('live_scene_summary', session.scene_summary || 'No scene memory yet.');
+    setText('live_scene_confidence', session.scene_confidence || 'unknown');
+    setText('live_risky_claim', session.scene_risky_claim || 'none');
+    setText('live_verification_status', session.verification_status || 'not needed');
+    setText('live_verification_summary', session.verification_summary || '');
+    setText('live_last_command', session.last_command || '');
+    setText('live_speaker_state', session.last_speaker_result || '');
+    setLink('live_exact_frames_link', session.debug_contact_sheet_url || '', 'Open exact frames Gemini saw');
+    setLink('live_replay_link', session.audio_url || '', 'Open saved narration audio');
+  }} catch (_error) {{
+  }}
+}}
+function startLivePolling() {{
+  if (viperLivePollTimer) {{
+    window.clearInterval(viperLivePollTimer);
+  }}
+  refreshLiveSession();
+  viperLivePollTimer = window.setInterval(refreshLiveSession, 1000);
+}}
+function stopLivePollingSoon() {{
+  window.setTimeout(function () {{
+    refreshLiveSession();
+    if (viperLivePollTimer) {{
+      window.clearInterval(viperLivePollTimer);
+      viperLivePollTimer = null;
+    }}
+  }}, 5000);
+}}
+function repeatLiveTranscript() {{
+  const text = document.getElementById('live_final_words')?.textContent || document.getElementById('live_raw_words')?.textContent || '';
+  if (text && text !== 'No final transcript yet.' && text !== 'No AI words yet.') {{
+    viperSpeakBrowser(text);
+  }}
+}}
+async function describeLiveNow() {{
+  if (!viperLiveSessionId) {{
+    startLiveDoorbell(viperLiveDoor || 'front');
+    return;
+  }}
+  const status = document.getElementById('live_doorbell_status');
+  try {{
+    const response = await fetch(viperUrl('api/live/session/' + encodeURIComponent(viperLiveSessionId) + '/describe'), {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: '{{}}'
+    }});
+    const payload = await response.json();
+    if (status) {{
+      status.textContent = payload.message || 'Describe-now request sent.';
+    }}
+    appendLiveLog(payload.message || 'Describe-now request sent.');
+    if (!payload.ok) {{
+      startLiveDoorbell(viperLiveDoor || 'front');
+    }} else {{
+      refreshLiveSession();
+    }}
+  }} catch (_error) {{
+    startLiveDoorbell(viperLiveDoor || 'front');
+  }}
+}}
+function stopLiveDoorbell() {{
+  if (viperLiveSource) {{
+    viperLiveSource.close();
+    viperLiveSource = null;
+  }}
+  viperAudioCursor = 0;
+  const status = document.getElementById('live_doorbell_status');
+  if (status) {{
+    status.textContent = 'Live description stopped.';
+  }}
+}}
+async function stopLiveDoorbellBackend() {{
+  if (viperLiveSessionId) {{
+    try {{
+      await fetch(viperUrl('api/live/session/' + encodeURIComponent(viperLiveSessionId) + '/stop'), {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: '{{}}'
+      }});
+    }} catch (_error) {{
+    }}
+  }}
+  stopLiveDoorbell();
+  stopLivePollingSoon();
+}}
+function startLiveDoorbell(door) {{
+  stopLiveDoorbell();
+  viperLiveDoor = door || 'front';
+  if ('speechSynthesis' in window) {{
+    window.speechSynthesis.cancel();
+  }}
+  const status = document.getElementById('live_doorbell_status');
+  const browserSpeech = document.getElementById('live_browser_speech')?.checked;
+  const speakerSpeech = document.getElementById('live_speaker_speech')?.checked;
+  const allSpeakers = document.getElementById('live_all_speakers')?.checked;
+  const forceConfirmation = document.getElementById('live_force_confirmation')?.checked;
+  const liveMode = document.getElementById('live_mode')?.value || 'rolling';
+  const seconds = document.getElementById('live_total_seconds')?.value || '30';
+  const chunkSeconds = document.getElementById('live_chunk_seconds')?.value || '3';
+  const pageParams = new URLSearchParams(window.location.search || '');
+  const sessionId = pageParams.get('session_id') || '';
+  const query = new URLSearchParams({{seconds: seconds, chunk_seconds: chunkSeconds, speak: speakerSpeech ? 'true' : 'false', all_speakers: allSpeakers ? 'true' : 'false', mode: liveMode, force_confirmation: forceConfirmation ? 'true' : 'false'}});
+  if (sessionId) {{
+    query.set('session_id', sessionId);
+  }}
+  const url = viperUrl('api/live/doorbell/' + door + '?' + query.toString());
+  if (status) {{
+    status.textContent = 'Starting live description for ' + door + ' door...';
+  }}
+  appendLiveLog('Starting live description for ' + door + ' door.');
+  viperLiveSource = new EventSource(url);
+  for (const type of ['session', 'status', 'update', 'transcript', 'raw_transcript', 'final_transcript', 'scene', 'audio', 'speaker_audio', 'warning', 'error', 'done']) {{
+    viperLiveSource.addEventListener(type, function (event) {{
+      let data = {{}};
+      try {{
+        data = JSON.parse(event.data || '{{}}');
+      }} catch (_error) {{
+        data = {{message: event.data || ''}};
+      }}
+      const message = data.message || '';
+      if (type === 'session' && data.session_id) {{
+        viperLiveSessionId = data.session_id;
+        setText('live_session_id', viperLiveSessionId);
+        startLivePolling();
+      }}
+      if (status) {{
+        status.textContent = message || type;
+      }}
+      if (message) {{
+        if (type === 'raw_transcript') {{
+          appendLiveLog('AI sees: ' + message);
+        }} else if (type === 'final_transcript') {{
+          appendLiveLog('Final AI transcript: ' + message);
+        }} else if (type === 'scene') {{
+          appendLiveLog('Scene ' + (data.change || 'unknown') + ': ' + message);
+        }} else {{
+          appendLiveLog(message);
+        }}
+      }}
+      if (type === 'audio' && browserSpeech) {{
+        playLivePcm(data.audio || '', data.sample_rate || 24000);
+      }}
+      if ((type === 'update' || type === 'final_transcript') && browserSpeech) {{
+        viperSpeakBrowser(message);
+      }}
+      if (type === 'done' || type === 'error') {{
+        stopLiveDoorbell();
+        stopLivePollingSoon();
+      }}
+    }});
+  }}
+  viperLiveSource.onerror = function () {{
+    if (status) {{
+      status.textContent = 'Live description connection closed.';
+    }}
+    stopLiveDoorbell();
+    stopLivePollingSoon();
+  }};
+}}
 document.addEventListener('submit', async function (event) {{
   const form = event.target;
   const submitter = event.submitter;
@@ -254,7 +598,26 @@ document.addEventListener('submit', async function (event) {{
       }}
       payload.append(element.name, element.value || '');
     }}
-    const response = await fetch(viperUrl((submitter && submitter.formAction) || form.getAttribute('action') || form.action), {{
+    const action = (submitter && submitter.getAttribute('formaction')) || form.getAttribute('action') || form.action;
+    if (String(action || '').includes('ui/voice/test')) {{
+      const selectedEngine = document.querySelector('[name="tts_engine"]')?.value || 'home_assistant';
+      const voiceNames = selectedEngine === 'gemini'
+        ? ['tts_engine', 'gemini_tts_model', 'gemini_tts_voice', 'gemini_tts_speed', 'gemini_tts_style', 'gemini_tts_min_interval_seconds']
+        : selectedEngine === 'openai'
+          ? ['tts_engine', 'openai_tts_model', 'openai_tts_voice', 'openai_tts_speed', 'openai_tts_instructions']
+          : ['tts_engine'];
+      for (const name of voiceNames) {{
+        const element = document.querySelector(`[name="${{name}}"]`);
+        if (element && !payload.has(name)) {{
+          payload.append(name, element.value || '');
+        }}
+      }}
+      const keepWarm = document.querySelector('[name="gemini_tts_keep_warm"]');
+      if (selectedEngine === 'gemini' && keepWarm && keepWarm.checked && !payload.has('gemini_tts_keep_warm')) {{
+        payload.append('gemini_tts_keep_warm', keepWarm.value || 'true');
+      }}
+    }}
+    const response = await fetch(viperUrl(action), {{
       method: (submitter && submitter.formMethod) || form.method || 'POST',
       body: payload.toString(),
       headers: {{
@@ -276,7 +639,66 @@ document.addEventListener('submit', async function (event) {{
     }}
   }}
 }});
+document.addEventListener('change', function (event) {{
+  if (event.target && event.target.matches('[name="tts_engine"]')) {{
+    updateVoiceEngineOptions();
+  }}
+  if (event.target && event.target.matches('[name="ai_style_default"]')) {{
+    updateDoorbellPromptOptions();
+  }}
+  if (event.target && event.target.matches('[name="doorbell_video_mode"], [name="ai_provider"]')) {{
+    updateDoorbellModeOptions();
+  }}
+  if (event.target && event.target.matches('#live_mode')) {{
+    updateLiveTestOptions();
+  }}
+}});
+document.addEventListener('DOMContentLoaded', function () {{
+  updateVoiceEngineOptions();
+  updateDoorbellPromptOptions();
+  updateDoorbellModeOptions();
+  updateLiveTestOptions();
+  const params = new URLSearchParams(window.location.search || '');
+  const liveDoor = params.get('live');
+  if (liveDoor === 'front' || liveDoor === 'back') {{
+    const liveMode = document.getElementById('live_mode');
+    if (liveMode && params.get('mode')) {{
+      liveMode.value = params.get('mode');
+    }}
+    const browserSpeech = document.getElementById('live_browser_speech');
+    if (browserSpeech) {{
+      browserSpeech.checked = params.get('speak') !== 'none';
+    }}
+    window.setTimeout(function () {{
+      startLiveDoorbell(liveDoor);
+    }}, 750);
+  }}
+}});
 document.addEventListener('click', async function (event) {{
+  const liveStart = event.target.closest('button[data-live-door]');
+  if (liveStart) {{
+    event.preventDefault();
+    startLiveDoorbell(liveStart.getAttribute('data-live-door') || 'front');
+    return;
+  }}
+  const liveStop = event.target.closest('button[data-live-stop="true"]');
+  if (liveStop) {{
+    event.preventDefault();
+    stopLiveDoorbellBackend();
+    return;
+  }}
+  const liveRepeat = event.target.closest('button[data-live-repeat="true"]');
+  if (liveRepeat) {{
+    event.preventDefault();
+    repeatLiveTranscript();
+    return;
+  }}
+  const liveDescribeNow = event.target.closest('button[data-live-describe-now="true"]');
+  if (liveDescribeNow) {{
+    event.preventDefault();
+    describeLiveNow();
+    return;
+  }}
   const button = event.target.closest('button[data-test-selected-chime="true"]');
   if (!button) {{
     return;
@@ -328,6 +750,8 @@ def _section(title, parts):
 
 def _normalize_page(page):
     page = str(page or "dashboard").strip().lower()
+    if page == "live-doorbell":
+        return "doorbells"
     known = {item[0] for item in PAGES}
     return page if page in known else "dashboard"
 
@@ -354,16 +778,131 @@ def _dashboard_summary(state):
     )
 
 
+def _ha_status_page(state):
+    snapshot = state.get("ha_status") or {}
+    system = snapshot.get("system") or {}
+    ha_status = (snapshot.get("home_assistant") or {}).get("api") or state.get("home_assistant") or {}
+    ha_config = (snapshot.get("home_assistant") or {}).get("config") or {}
+    memory = system.get("memory") or {}
+    cpu = system.get("cpu") or {}
+    load = system.get("load_average") or {}
+    process = system.get("process") or {}
+    storage = snapshot.get("storage") or []
+    rows = [
+        '<div class="summary">',
+        f"<p><strong>Viper Core:</strong> {_e(state.get('version', 'unknown'))}; uptime {_e(system.get('uptime', 'unknown'))}.</p>",
+        f"<p><strong>Home Assistant API:</strong> {_e(ha_status.get('message', 'unknown'))}; {_e(ha_status.get('latency_ms', 0))} ms.</p>",
+        f"<p><strong>Home Assistant:</strong> {_e(ha_config.get('version') or 'unknown')} in {_e(ha_config.get('time_zone') or 'unknown')}.</p>",
+        f"<p><strong>CPU:</strong> {_e(cpu.get('cores', 0))} cores; {_e(cpu.get('speed_mhz') or 'unknown')} MHz; load {_e(load.get('one', 0))}, {_e(load.get('five', 0))}, {_e(load.get('fifteen', 0))}.</p>",
+        f"<p><strong>Memory:</strong> {_e(_format_bytes(memory.get('used')))} used of {_e(_format_bytes(memory.get('total')))} ({_e(memory.get('used_percent', 0))}%).</p>",
+        f"<p><strong>Viper Process:</strong> PID {_e(process.get('pid', 'unknown'))}; {_e(_format_bytes(process.get('memory')))} memory.</p>",
+        "</div>",
+    ]
+    if cpu.get("model"):
+        rows.append(f"<p><strong>Processor:</strong> {_e(cpu.get('model'))}</p>")
+    if ha_config.get("error"):
+        rows.append(f"<p><strong>HA config read:</strong> {_e(ha_config.get('error'))}</p>")
+    rows.append(_storage_table(storage))
+    return "".join(rows)
+
+
+def _storage_table(storage):
+    if not storage:
+        return "<p>Storage status has not refreshed yet.</p>"
+    rows = ["<table><thead><tr><th>Area</th><th>Used</th><th>Free</th><th>Total</th><th>Path</th></tr></thead><tbody>"]
+    for item in storage:
+        if not item.get("ok"):
+            rows.append(f"<tr><td>{_e(item.get('label'))}</td><td colspan=\"4\">{_e(item.get('message', 'not available'))}</td></tr>")
+            continue
+        rows.append(
+            "<tr>"
+            f"<td>{_e(item.get('label'))}</td>"
+            f"<td>{_e(_format_bytes(item.get('used')))} ({_e(item.get('used_percent', 0))}%)</td>"
+            f"<td>{_e(_format_bytes(item.get('free')))}</td>"
+            f"<td>{_e(_format_bytes(item.get('total')))}</td>"
+            f"<td>{_e(item.get('path'))}</td>"
+            "</tr>"
+        )
+    rows.append("</tbody></table>")
+    return "".join(rows)
+
+
+def _speaker_health_table(speakers):
+    if not speakers:
+        return "<p>Speaker health has not refreshed yet.</p>"
+    rows = ["<table><thead><tr><th>Speaker</th><th>Status</th><th>Type</th><th>Routes</th><th>Details</th></tr></thead><tbody>"]
+    for item in speakers:
+        status = "OK" if item.get("ok") else "Needs attention"
+        if not item.get("enabled"):
+            status = "Disabled"
+        details = item.get("message") or item.get("friendly_name") or item.get("id") or ""
+        if item.get("volume") is not None:
+            details = f"{details}; volume {item.get('volume')}"
+        if item.get("muted") is not None:
+            details = f"{details}; muted {item.get('muted')}"
+        if item.get("latency_ms") is not None:
+            details = f"{details}; {item.get('latency_ms')} ms"
+        rows.append(
+            "<tr>"
+            f"<td>{_e(item.get('name'))}</td>"
+            f"<td>{_e(status)}: {_e(item.get('state', 'unknown'))}</td>"
+            f"<td>{_e(item.get('type'))}</td>"
+            f"<td>{_e(item.get('routes'))}</td>"
+            f"<td>{_e(details.strip('; '))}</td>"
+            "</tr>"
+        )
+    rows.append("</tbody></table>")
+    return "".join(rows)
+
+
+def _entity_health_table(status):
+    entities = status.get("dependency_entities") or {}
+    rows = [
+        '<div class="summary">',
+        f"<p><strong>Dependencies:</strong> {_e(status.get('dependencies_message', 'unknown'))}</p>",
+        f"<p><strong>Device refresh:</strong> {_e(status.get('device_message', 'unknown'))}</p>",
+        "</div>",
+    ]
+    if not entities:
+        rows.append("<p>No dependency entities have been checked yet.</p>")
+        return "".join(rows)
+    rows.append("<table><thead><tr><th>Entity</th><th>Status</th><th>Friendly Name</th></tr></thead><tbody>")
+    for entity_id, item in sorted(entities.items()):
+        rows.append(
+            "<tr>"
+            f"<td>{_e(entity_id)}</td>"
+            f"<td>{_e('OK' if item.get('ok') else 'Needs attention')}: {_e(item.get('state', 'unknown'))}</td>"
+            f"<td>{_e(item.get('friendly_name') or item.get('message') or '')}</td>"
+            "</tr>"
+        )
+    rows.append("</tbody></table>")
+    return "".join(rows)
+
+
+def _recent_issues_table(events):
+    if not events:
+        return "<p>No recent Viper issues recorded.</p>"
+    rows = ["<table><thead><tr><th>Event</th><th>Message</th><th>Payload</th></tr></thead><tbody>"]
+    for item in events:
+        rows.append(
+            "<tr>"
+            f"<td>{_e(item.get('event_type', 'event'))}</td>"
+            f"<td>{_e(item.get('message', ''))}</td>"
+            f"<td>{_e(item.get('payload', ''))}</td>"
+            "</tr>"
+        )
+    rows.append("</tbody></table>")
+    return "".join(rows)
+
+
 def _doorbell_summary(settings):
     mode = settings.get("doorbell_video_mode", "fast")
     front_stream = "configured" if settings.get("front_door_stream_url") else "not configured"
     back_stream = "configured" if settings.get("back_door_stream_url") else "not configured"
     return (
         '<div class="summary">'
-        f"<p><strong>Automatic Video Follow-Up:</strong> {_e(mode)}</p>"
-        f"<p><strong>Front Snapshot:</strong> {_e(settings.get('front_door_camera_entity', 'camera.front_door_snapshot'))}</p>"
-        f"<p><strong>Back Snapshot:</strong> {_e(settings.get('back_door_camera_entity', 'camera.back_door_snapshot'))}</p>"
-        f"<p><strong>Live Video:</strong> front {_e(front_stream)}, back {_e(back_stream)}.</p>"
+        f"<p><strong>Doorbell Mode:</strong> {_e(mode)}</p>"
+        f"<p><strong>RTSP Streams:</strong> front {_e(front_stream)}, back {_e(back_stream)}.</p>"
         "</div>"
     )
 
@@ -428,29 +967,95 @@ def _add_speaker_form():
 
 def _doorbell_ai_form(settings):
     mode = settings.get("doorbell_video_mode", "fast")
+    provider = settings.get("ai_provider", "gemini")
+    provider_options = "".join(
+        f'<option value="{_e(value)}"{ " selected" if value == provider else ""}>{_e(label)}</option>'
+        for value, label in [("gemini", "Gemini"), ("openai", "OpenAI")]
+    )
     mode_options = []
     for value, label in [
-        ("fast", "Fast: still image only"),
-        ("smart", "Smart: live follow-up only when still image is weak"),
-        ("detailed", "Detailed: live follow-up after every alert"),
-        ("manual", "Manual: only when a button is pressed"),
+        ("fast", "Still Image"),
+        ("live", "Live Narration"),
+        ("smart", "Smart Still, Then Live If Unclear"),
     ]:
         selected = " selected" if value == mode else ""
         mode_options.append(f'<option value="{_e(value)}"{selected}>{_e(label)}</option>')
+    openai_status = "configured" if settings.get("openai_configured") else "not configured"
+    gemini_status = "configured" if settings.get("gemini_configured") else "not configured"
+    prompt_editor = _default_ai_prompt_editor(settings)
     return f"""<form action="ui/settings" method="post">
-{_ai_prompt_job(settings, "front_photo", "Front Door Still Photo")}
-{_ai_prompt_job(settings, "back_photo", "Back Door Still Photo")}
-{_ai_prompt_job(settings, "manual_video", "Manual Live Video")}
-{_ai_prompt_job(settings, "smart_video", "Smart Live Video Follow-Up")}
-{_ai_prompt_job(settings, "detailed_video", "Detailed Live Video Follow-Up")}
-<label for="doorbell_video_mode">Live Video Mode</label>
+<label for="doorbell_video_mode">Normal Doorbell Mode</label>
 <select id="doorbell_video_mode" name="doorbell_video_mode">{''.join(mode_options)}</select>
-<label for="doorbell_live_video_seconds">Live Video Length, Seconds</label>
-<input id="doorbell_live_video_seconds" name="doorbell_live_video_seconds" type="number" min="2" max="10" value="{_e(settings.get('doorbell_live_video_seconds', 4))}">
-<label for="doorbell_live_video_frames">Live Video Frames To Analyze</label>
+<div data-show-when-live="true">
+<p><strong>Live Narration:</strong> Uses Gemini Live for both video understanding and live speech.</p>
+<p><strong>Gemini key:</strong> {_e(gemini_status)}</p>
+</div>
+<div data-hide-when-live="true">
+<label for="ai_provider">Still Image AI System</label>
+<select id="ai_provider" name="ai_provider">{provider_options}</select>
+{prompt_editor}
+<div data-provider-when="gemini">
+<p><strong>Gemini key:</strong> {_e(gemini_status)}</p>
+</div>
+<div data-provider-when="openai">
+<p><strong>OpenAI key:</strong> {_e(openai_status)}</p>
+</div>
+</div>
+<div data-doorbell-when="live smart">
+<label for="doorbell_live_video_seconds">Live Narration Length, Seconds</label>
+<input id="doorbell_live_video_seconds" name="doorbell_live_video_seconds" type="number" min="25" max="120" value="{_e(settings.get('doorbell_live_video_seconds', 30))}">
+</div>
+<div data-show-when-live="true">
+<label for="live_speaker_chunk_seconds">Speaker Update Timing, Seconds</label>
+<input id="live_speaker_chunk_seconds" name="live_speaker_chunk_seconds" type="number" min="1" max="5" value="{_e(settings.get('live_speaker_chunk_seconds', 2))}">
+</div>
+<div data-show-when-smart="true">
+<label for="doorbell_live_video_frames">Smart Follow-Up Frames To Analyze</label>
 <input id="doorbell_live_video_frames" name="doorbell_live_video_frames" type="number" min="2" max="6" value="{_e(settings.get('doorbell_live_video_frames', 4))}">
+</div>
+<details>
+<summary>Advanced AI Settings</summary>
+<div data-hide-when-live="true">
+<label for="gemini_vision_model">Gemini Vision Model</label>
+<input id="gemini_vision_model" name="gemini_vision_model" value="{_e(settings.get('gemini_vision_model', 'gemini-3.5-flash'))}">
+<div data-provider-when="openai">
+<label for="openai_api_key">New OpenAI API Key</label>
+<input id="openai_api_key" name="openai_api_key" type="password" autocomplete="off">
+<label><input name="clear_openai_api_key" type="checkbox" value="true"> Clear saved OpenAI key</label>
+<label for="openai_vision_model">OpenAI Vision Model</label>
+<input id="openai_vision_model" name="openai_vision_model" value="{_e(settings.get('openai_vision_model', 'gpt-5.6-terra'))}">
+</div>
+</div>
+<div data-show-when-live="true">
+<label for="gemini_vision_model_live">Gemini Live Model</label>
+<input id="gemini_vision_model_live" name="gemini_live_model" value="{_e(settings.get('gemini_live_model', 'gemini-3.1-flash-live-preview'))}">
+</div>
+</details>
 <button type="submit">Save Doorbell AI Settings</button>
 </form>"""
+
+
+def _default_ai_prompt_editor(settings):
+    styles = settings.get("ai_description_styles") or {}
+    custom = settings.get("ai_custom_descriptions") or {}
+    selected = styles.get("front_photo") or "balanced"
+    if len({styles.get(job) for job in ("front_photo", "back_photo", "manual_video", "smart_video", "detailed_video")}) > 1:
+        selected = "balanced"
+    custom_value = next((str(custom.get(job) or "").strip() for job in ("front_photo", "back_photo", "manual_video", "smart_video", "detailed_video") if str(custom.get(job) or "").strip()), "")
+    options = []
+    for value, text in _ai_style_options():
+        selected_attr = " selected" if value == selected else ""
+        options.append(f'<option value="{_e(value)}"{selected_attr}>{_e(text)}</option>')
+    custom_hidden = "" if selected == "custom" else " hidden"
+    return (
+        '<h3>Prompt Editor</h3>'
+        '<label for="ai_style_default">Prompt Style</label>'
+        f'<select id="ai_style_default" name="ai_style_default">{"".join(options)}</select>'
+        f'<div data-ai-custom-default{custom_hidden}>'
+        '<label for="ai_custom_default">Custom Prompt</label>'
+        f'<textarea id="ai_custom_default" name="ai_custom_default" rows="5">{_e(custom_value)}</textarea>'
+        '</div>'
+    )
 
 
 def _ai_prompt_job(settings, job, label):
@@ -464,14 +1069,7 @@ def _ai_prompt_job(settings, job, label):
         "detailed_video": "detailed_blind",
     }.get(job, "balanced")
     options = []
-    for value, text in [
-        ("balanced", "Balanced"),
-        ("fast_security", "Fast security summary"),
-        ("people_movement", "People and movement"),
-        ("packages_deliveries", "Packages and deliveries"),
-        ("detailed_blind", "Detailed for blind user"),
-        ("custom", "Custom"),
-    ]:
+    for value, text in _ai_style_options():
         selected_attr = " selected" if value == selected else ""
         options.append(f'<option value="{_e(value)}"{selected_attr}>{_e(text)}</option>')
     custom_value = custom.get(job, "")
@@ -484,15 +1082,74 @@ def _ai_prompt_job(settings, job, label):
     )
 
 
+def _ai_style_options():
+    return [
+        ("balanced", "Balanced"),
+        ("fast_security", "Fast security summary"),
+        ("people_movement", "People and movement"),
+        ("packages_deliveries", "Packages and deliveries"),
+        ("detailed_blind", "Detailed for blind user"),
+        ("custom", "Custom"),
+    ]
+
+
 def _doorbell_test_buttons():
     return (
         '<div class="actions">'
-        + _post_button("ui/test/doorbell/front", "", "", "Test Front Doorbell")
-        + _post_button("ui/test/doorbell/back", "", "", "Test Back Doorbell")
-        + _post_button("ui/test/doorbell_video/front", "", "", "Test Front Live Video")
-        + _post_button("ui/test/doorbell_video/back", "", "", "Test Back Live Video")
+        + _post_button("ui/test/doorbell/front", "", "", "Test Front Normal Flow")
+        + _post_button("ui/test/doorbell/back", "", "", "Test Back Normal Flow")
         + "</div>"
     )
+
+
+def _live_doorbell_panel(settings):
+    return f"""<div>
+<h3>Manual Live Test</h3>
+<p id="live_doorbell_status" class="status-line" role="status" aria-live="polite">Ready.</p>
+<p class="muted">Manual tests always ask the AI to report the current scene. Normal doorbell events stay quieter and speak only useful changes.</p>
+<label for="live_mode">Manual Live Test Type</label>
+<select id="live_mode">
+<option value="gemini_true_live">Gemini True Live Audio</option>
+<option value="rolling">Rolling AI Updates</option>
+</select>
+<label for="live_total_seconds">Manual Live Test Length, Seconds</label>
+<input id="live_total_seconds" type="number" min="25" max="120" value="{_e(settings.get('doorbell_live_video_seconds', 30))}">
+<div data-live-when="rolling">
+<label for="live_chunk_seconds">Update Every, Seconds</label>
+<input id="live_chunk_seconds" type="number" min="2" max="8" value="{_e(settings.get('live_doorbell_chunk_seconds', 3))}">
+</div>
+<label class="inline-check" for="live_force_confirmation"><input id="live_force_confirmation" type="checkbox" checked> Describe the current scene immediately during tests</label>
+<label class="inline-check" for="live_browser_speech"><input id="live_browser_speech" type="checkbox" checked> Speak updates in this browser</label>
+<label class="inline-check" for="live_speaker_speech"><input id="live_speaker_speech" type="checkbox"> Also speak updates on speakers</label>
+<label class="inline-check" for="live_all_speakers"><input id="live_all_speakers" type="checkbox"> Use every enabled speaker instead of only doorbell speakers</label>
+<div class="actions">
+<button type="button" data-live-door="front">Test Front Live</button>
+<button type="button" data-live-door="back">Test Back Live</button>
+<button type="button" data-live-repeat="true">Repeat Last AI Transcript</button>
+<button type="button" data-live-describe-now="true">Describe Now</button>
+<button type="button" data-live-stop="true">Stop Live Narration</button>
+</div>
+<div class="live-console" aria-label="Live session details">
+<p><strong>Session:</strong> <span id="live_session_id">Not started.</span></p>
+<p><strong>State:</strong> <span id="live_session_state">Idle.</span></p>
+<p><strong>Frames sent:</strong> <span id="live_frames_sent">0</span></p>
+<p><strong>Frames discarded:</strong> <span id="live_frames_discarded">0</span></p>
+<p><strong>Visual checks:</strong> <span id="live_visual_prompts">0</span></p>
+<p><strong>AI words:</strong> <span id="live_raw_words">No AI words yet.</span></p>
+<p><strong>Final transcript:</strong> <span id="live_final_words">No final transcript yet.</span></p>
+<p><strong>Scene change:</strong> <span id="live_scene_change">unknown</span></p>
+<p><strong>Scene memory:</strong> <span id="live_scene_summary">No scene memory yet.</span></p>
+<p><strong>Confidence:</strong> <span id="live_scene_confidence">unknown</span></p>
+<p><strong>Risky claim:</strong> <span id="live_risky_claim">none</span></p>
+<p><strong>Verification:</strong> <span id="live_verification_status">not needed</span></p>
+<p><strong>Verification summary:</strong> <span id="live_verification_summary"></span></p>
+<p><strong>Last command:</strong> <span id="live_last_command"></span></p>
+<p><strong>Speaker status:</strong> <span id="live_speaker_state"></span></p>
+<p><a id="live_exact_frames_link" hidden>Open exact frames Gemini saw</a></p>
+<p><a id="live_replay_link" hidden>Open saved narration audio</a></p>
+</div>
+<div id="live_doorbell_log" class="live-log" role="log" aria-live="polite" aria-label="Live doorbell description updates"></div>
+</div>"""
 
 
 def _fridge_test_buttons():
@@ -656,6 +1313,141 @@ def _vacuum_form():
 </div>"""
 
 
+def _vacuum_fan_speed_form(vacuum, controls=None):
+    controls = controls or []
+    control_vacuum = next((item for item in controls if item.get("domain") == "vacuum" and (item.get("attributes") or {}).get("fan_speed_list")), None)
+    if control_vacuum:
+        vacuum = control_vacuum
+    attrs = vacuum.get("attributes") or {}
+    entity_id = vacuum.get("entity_id") or "vacuum.cinderella"
+    speeds = attrs.get("fan_speed_list") if isinstance(attrs.get("fan_speed_list"), list) else []
+    if not speeds:
+        return "<p>No vacuum suction speed list is currently exposed by Home Assistant.</p>"
+    options = []
+    current = str(attrs.get("fan_speed") or "")
+    for speed in speeds:
+        selected = " selected" if str(speed) == current else ""
+        options.append(f'<option value="{_e(speed)}"{selected}>{_e(speed)}</option>')
+    return f"""<form action="ui/vacuum/control" method="post" data-async="true" data-status-target="vacuum_control_status">
+<h3>Suction Speed</h3>
+<input type="hidden" name="entity_id" value="{_e(entity_id)}">
+<label for="vacuum_fan_speed">Suction Speed</label>
+<select id="vacuum_fan_speed" name="fan_speed">{''.join(options)}</select>
+<button type="submit" data-async="true" data-status-target="vacuum_control_status">Set Suction Speed</button>
+</form>"""
+
+
+def _vacuum_dock_actions_form():
+    return """<form action="ui/vacuum/control" method="post" data-async="true" data-status-target="vacuum_control_status">
+<h3>Dock Actions</h3>
+<input type="hidden" name="entity_id" value="vacuum.cinderella">
+<input type="hidden" name="command" value="app_start_collect_dust">
+<button type="submit" data-async="true" data-status-target="vacuum_control_status">Empty Dock Now</button>
+</form>"""
+
+
+def _vacuum_dock_empty_mode_form(controls):
+    control = next((item for item in controls if item.get("entity_id") == "select.cinderella_dock_empty_mode"), None)
+    if not control:
+        return "<p>Dock empty mode is not currently exposed by Home Assistant.</p>"
+    attrs = control.get("attributes") or {}
+    options = attrs.get("options") if isinstance(attrs.get("options"), list) else []
+    if not options:
+        return "<p>Dock empty mode is not currently reporting options.</p>"
+    current = str(control.get("state") or "")
+    option_tags = "".join(f'<option value="{_e(option)}"{ " selected" if str(option) == current else ""}>{_e(option)}</option>' for option in options)
+    return f"""<form action="ui/vacuum/control" method="post" data-async="true" data-status-target="vacuum_control_status">
+<h3>Dock Empty Mode</h3>
+<input type="hidden" name="entity_id" value="select.cinderella_dock_empty_mode">
+<label for="vacuum_dock_empty_mode">Dock Empty Mode</label>
+<select id="vacuum_dock_empty_mode" name="option">{option_tags}</select>
+<button type="submit" data-async="true" data-status-target="vacuum_control_status">Set Dock Empty Mode</button>
+</form>"""
+
+
+def _vacuum_room_clean_form(settings, control):
+    rooms = ((control.get("vacuum_rooms") or {}).get("vacuum.cinderella") or [])
+    current_mode = str(settings.get("vacuum_cleaning_mode") or "vacuum_mop")
+    mode_options = "".join(
+        f'<option value="{value}"{ " selected" if value == current_mode else ""}>{label}</option>'
+        for value, label in (
+            ("vacuum_mop", "Vacuum and Mop"),
+            ("vacuum_only", "Vacuum Only"),
+            ("mop_only", "Mop Only"),
+        )
+    )
+    if rooms:
+        room_choices = "".join(
+            f'<label class="room-option" for="vacuum_room_{_e(room.get("segment"))}">'
+            f'<input id="vacuum_room_{_e(room.get("segment"))}" type="checkbox" name="segments" value="{_e(room.get("segment"))}"> '
+            f'{_e(room.get("name") or room.get("label") or "Room")}<span class="muted">, room ID {_e(room.get("segment"))}</span></label>'
+            for room in rooms
+        )
+        room_body = f"""<fieldset>
+<legend>Choose Rooms To Clean</legend>
+<div class="room-grid">{room_choices}</div>
+</fieldset>"""
+    else:
+        room_body = "<p>No room choices are saved yet. Press Refresh Room Choices first.</p>"
+    return f"""<form action="ui/vacuum/rooms" method="post">
+<h3>Room Cleaning</h3>
+<input type="hidden" name="entity_id" value="vacuum.cinderella">
+<button type="submit" class="secondary">Refresh Room Choices</button>
+</form>
+<form action="ui/vacuum/room_clean" method="post" data-async="true" data-status-target="vacuum_control_status">
+<h3>Room Cleaning</h3>
+<input type="hidden" name="entity_id" value="vacuum.cinderella">
+<label for="vacuum_cleaning_mode">Cleaning Job Mode</label>
+<select id="vacuum_cleaning_mode" name="vacuum_cleaning_mode">{mode_options}</select>
+{room_body}
+<label for="vacuum_room_repeat">Repeat Count</label>
+<input id="vacuum_room_repeat" name="repeat" type="number" min="1" max="3" value="{_e(settings.get('vacuum_room_repeat_count', 1))}">
+<button type="submit" data-async="true" data-status-target="vacuum_control_status">Clean Selected Rooms</button>
+</form>"""
+
+
+def _vacuum_control_table(controls):
+    if not controls:
+        return "<p>No extra Roborock controls were found yet. Refresh the page after Home Assistant finishes loading the Roborock integration.</p>"
+    rows = ["<h3>Roborock Entities</h3><table><thead><tr><th>Control</th><th>State</th><th>Action</th></tr></thead><tbody>"]
+    for control in controls:
+        entity_id = control.get("entity_id", "")
+        if entity_id == "select.cinderella_dock_empty_mode":
+            continue
+        domain = control.get("domain", "")
+        attrs = control.get("attributes") or {}
+        label = control.get("friendly_name") or entity_id
+        action = ""
+        if domain == "select":
+            options = attrs.get("options") if isinstance(attrs.get("options"), list) else []
+            option_tags = "".join(f'<option value="{_e(option)}"{ " selected" if str(option) == str(control.get("state")) else ""}>{_e(option)}</option>' for option in options)
+            action = f'<form action="ui/vacuum/control" method="post" data-async="true" data-status-target="vacuum_control_status"><input type="hidden" name="entity_id" value="{_e(entity_id)}"><select name="option">{option_tags}</select><button type="submit" data-async="true" data-status-target="vacuum_control_status">Set</button></form>'
+        elif domain == "number":
+            action = f'<form action="ui/vacuum/control" method="post" data-async="true" data-status-target="vacuum_control_status"><input type="hidden" name="entity_id" value="{_e(entity_id)}"><input name="value" type="number" min="{_e(attrs.get("min", 0))}" max="{_e(attrs.get("max", 100))}" step="{_e(attrs.get("step", 1))}" value="{_e(control.get("state", ""))}"><button type="submit" data-async="true" data-status-target="vacuum_control_status">Set</button></form>'
+        elif domain == "switch":
+            next_state = "false" if str(control.get("state")).lower() == "on" else "true"
+            label_text = "Turn Off" if next_state == "false" else "Turn On"
+            action = f'<form action="ui/vacuum/control" method="post" data-async="true" data-status-target="vacuum_control_status"><input type="hidden" name="entity_id" value="{_e(entity_id)}"><input type="hidden" name="state" value="{next_state}"><button type="submit" data-async="true" data-status-target="vacuum_control_status">{label_text}</button></form>'
+        elif domain == "button":
+            action = f'<form action="ui/vacuum/control" method="post" data-async="true" data-status-target="vacuum_control_status"><input type="hidden" name="entity_id" value="{_e(entity_id)}"><button type="submit" data-async="true" data-status-target="vacuum_control_status">Press</button></form>'
+        elif domain == "vacuum":
+            speeds = attrs.get("fan_speed_list") if isinstance(attrs.get("fan_speed_list"), list) else []
+            if speeds:
+                option_tags = "".join(f'<option value="{_e(speed)}"{ " selected" if str(speed) == str(attrs.get("fan_speed")) else ""}>{_e(speed)}</option>' for speed in speeds)
+                action = f'<form action="ui/vacuum/control" method="post" data-async="true" data-status-target="vacuum_control_status"><input type="hidden" name="entity_id" value="{_e(entity_id)}"><select name="fan_speed">{option_tags}</select><button type="submit" data-async="true" data-status-target="vacuum_control_status">Set Suction</button></form>'
+            else:
+                action = "<span class='muted'>Status only</span>"
+        elif domain == "fan":
+            presets = attrs.get("preset_modes") if isinstance(attrs.get("preset_modes"), list) else []
+            preset_tags = "".join(f'<option value="{_e(preset)}"{ " selected" if str(preset) == str(attrs.get("preset_mode")) else ""}>{_e(preset)}</option>' for preset in presets)
+            action = f'<form action="ui/vacuum/control" method="post" data-async="true" data-status-target="vacuum_control_status"><input type="hidden" name="entity_id" value="{_e(entity_id)}"><select name="preset_mode">{preset_tags}</select><button type="submit" data-async="true" data-status-target="vacuum_control_status">Set Preset</button></form>'
+        else:
+            action = "<span class='muted'>Status only</span>"
+        rows.append(f"<tr><td>{_e(label)}<br><span class='muted'>{_e(entity_id)}</span></td><td>{_e(control.get('state', ''))}</td><td>{action}</td></tr>")
+    rows.append("</tbody></table>")
+    return "".join(rows)
+
+
 def _vacuum_status(vacuum, status_sensor=None):
     if not vacuum:
         return "<p>Vacuum status has not refreshed yet.</p>"
@@ -690,18 +1482,18 @@ def _refrigerator_status(refrigerator):
 
 def _settings_form(settings):
     gemini_status = "configured" if settings.get("gemini_configured") else "not configured"
+    openai_status = "configured" if settings.get("openai_configured") else "not configured"
     pushover_status = "configured" if settings.get("pushover_configured") else "not configured"
     return f"""<form action="ui/settings" method="post">
 <p><strong>Gemini key:</strong> {_e(gemini_status)}</p>
+<p><strong>OpenAI key:</strong> {_e(openai_status)}</p>
 <p><strong>Pushover:</strong> {_e(pushover_status)}</p>
-<label for="external_base_url">External Core URL For Chime Playback</label>
-<input id="external_base_url" name="external_base_url" value="{_e(settings.get('external_base_url', ''))}" placeholder="http://homeassistant.local:8099">
+<label for="external_base_url">External Core URL For Phone Links</label>
+<input id="external_base_url" name="external_base_url" value="{_e(settings.get('external_base_url', ''))}" placeholder="http://100.x.x.x:8099">
+<label for="speaker_base_url">Speaker Media URL On Home Network</label>
+<input id="speaker_base_url" name="speaker_base_url" value="{_e(settings.get('speaker_base_url', ''))}" placeholder="http://192.168.4.36:8099">
 <label for="gemini_vision_model">Gemini Vision Model</label>
 <input id="gemini_vision_model" name="gemini_vision_model" value="{_e(settings.get('gemini_vision_model', 'gemini-3.5-flash'))}">
-<label for="front_door_camera_entity">Front Door Camera Entity</label>
-<input id="front_door_camera_entity" name="front_door_camera_entity" value="{_e(settings.get('front_door_camera_entity', 'camera.front_door_snapshot'))}">
-<label for="back_door_camera_entity">Back Door Camera Entity</label>
-<input id="back_door_camera_entity" name="back_door_camera_entity" value="{_e(settings.get('back_door_camera_entity', 'camera.back_door_snapshot'))}">
 <label for="doorbell_dedupe_seconds">Doorbell Duplicate Window, Seconds</label>
 <input id="doorbell_dedupe_seconds" name="doorbell_dedupe_seconds" type="number" min="5" max="180" value="{_e(settings.get('doorbell_dedupe_seconds', 30))}">
 <label for="fridge_stale_minutes">Refrigerator Door Stale Warning, Minutes</label>
@@ -713,12 +1505,94 @@ def _settings_form(settings):
 <label for="gemini_api_key">New Gemini API Key</label>
 <input id="gemini_api_key" name="gemini_api_key" type="password" autocomplete="off">
 <label><input name="clear_gemini_api_key" type="checkbox" value="true"> Clear saved Gemini key</label>
+<label for="openai_api_key">New OpenAI API Key</label>
+<input id="openai_api_key" name="openai_api_key" type="password" autocomplete="off">
+<label><input name="clear_openai_api_key" type="checkbox" value="true"> Clear saved OpenAI key</label>
 <label for="pushover_user_key">Pushover User Key</label>
 <input id="pushover_user_key" name="pushover_user_key" type="password" autocomplete="off">
 <label for="pushover_api_token">Pushover API Token</label>
 <input id="pushover_api_token" name="pushover_api_token" type="password" autocomplete="off">
 <label><input name="clear_pushover" type="checkbox" value="true"> Clear saved Pushover keys</label>
 <button type="submit">Save Settings</button>
+</form>"""
+
+
+def _voice_form(settings):
+    engine = settings.get("tts_engine", "home_assistant")
+    voice = settings.get("gemini_tts_voice", "Sulafat")
+    speed = settings.get("gemini_tts_speed", "fast")
+    engine_options = "".join(
+        f'<option value="{_e(value)}"{ " selected" if value == engine else ""}>{_e(label)}</option>'
+        for value, label in [
+            ("home_assistant", "Home Assistant TTS"),
+            ("gemini", "Gemini TTS"),
+            ("openai", "OpenAI TTS"),
+        ]
+    )
+    voice_options = "".join(
+        f'<option value="{_e(item)}"{ " selected" if item == voice else ""}>{_e(item)}</option>'
+        for item in [
+            "Sulafat", "Kore", "Puck", "Iapetus", "Aoede", "Zephyr", "Charon", "Fenrir", "Leda", "Orus",
+            "Callirrhoe", "Autonoe", "Enceladus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib",
+            "Rasalgethi", "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima",
+            "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia", "Sadaltager",
+        ]
+    )
+    speed_options = "".join(
+        f'<option value="{_e(value)}"{ " selected" if value == speed else ""}>{_e(label)}</option>'
+        for value, label in [("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast"), ("very_fast", "Very Fast")]
+    )
+    openai_voice = settings.get("openai_tts_voice", "coral")
+    openai_speed = settings.get("openai_tts_speed", "fast")
+    openai_voice_options = "".join(
+        f'<option value="{_e(item)}"{ " selected" if item == openai_voice else ""}>{_e(item)}</option>'
+        for item in ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse", "marin", "cedar"]
+    )
+    openai_speed_options = "".join(
+        f'<option value="{_e(value)}"{ " selected" if value == openai_speed else ""}>{_e(label)}</option>'
+        for value, label in [("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast"), ("very_fast", "Very Fast")]
+    )
+    keep_warm_checked = " checked" if settings.get("gemini_tts_keep_warm") else ""
+    gemini_hidden = "" if engine == "gemini" else " hidden"
+    openai_hidden = "" if engine == "openai" else " hidden"
+    return f"""<form action="ui/voice/settings" method="post">
+<label for="tts_engine">Speech Engine</label>
+<select id="tts_engine" name="tts_engine">{engine_options}</select>
+<div data-tts-engine="gemini"{gemini_hidden}>
+<h3>Gemini Voice</h3>
+<label for="gemini_tts_model">Gemini TTS Model</label>
+<input id="gemini_tts_model" name="gemini_tts_model" value="{_e(settings.get('gemini_tts_model', 'gemini-3.1-flash-tts-preview'))}">
+<label for="gemini_tts_voice">Gemini Voice</label>
+<select id="gemini_tts_voice" name="gemini_tts_voice">{voice_options}</select>
+<label for="gemini_tts_speed">Speech Speed</label>
+<select id="gemini_tts_speed" name="gemini_tts_speed">{speed_options}</select>
+<label for="gemini_tts_style">Delivery Style</label>
+<input id="gemini_tts_style" name="gemini_tts_style" value="{_e(settings.get('gemini_tts_style', 'warm, clear, friendly'))}">
+<label for="gemini_tts_min_interval_seconds">Minimum Seconds Between Gemini TTS Calls</label>
+<input id="gemini_tts_min_interval_seconds" name="gemini_tts_min_interval_seconds" type="number" min="0" max="600" value="{_e(settings.get('gemini_tts_min_interval_seconds', 0))}">
+<label><input name="gemini_tts_keep_warm" type="checkbox" value="true"{keep_warm_checked}> Keep Gemini TTS Warm</label>
+</div>
+<div data-tts-engine="openai"{openai_hidden}>
+<h3>OpenAI Voice</h3>
+<label for="openai_tts_model">OpenAI TTS Model</label>
+<input id="openai_tts_model" name="openai_tts_model" value="{_e(settings.get('openai_tts_model', 'gpt-4o-mini-tts'))}">
+<label for="openai_tts_voice">OpenAI Voice</label>
+<select id="openai_tts_voice" name="openai_tts_voice">{openai_voice_options}</select>
+<label for="openai_tts_speed">OpenAI Speech Speed</label>
+<select id="openai_tts_speed" name="openai_tts_speed">{openai_speed_options}</select>
+<label for="openai_tts_instructions">OpenAI Voice Instructions</label>
+<input id="openai_tts_instructions" name="openai_tts_instructions" value="{_e(settings.get('openai_tts_instructions', 'Warm, clear, friendly home assistant voice.'))}">
+</div>
+<button type="submit">Save Voice Settings</button>
+</form>"""
+
+
+def _voice_test_form():
+    return """<form action="ui/voice/test" method="post" data-async="true" data-status-target="voice_test_status">
+<p id="voice_test_status" class="status-line" role="status" aria-live="polite"></p>
+<label for="voice_test_message">Test Message</label>
+<textarea id="voice_test_message" name="message" rows="3">Viper Core voice test is working.</textarea>
+<button type="submit" data-async="true" data-status-target="voice_test_status">Test Voice</button>
 </form>"""
 
 
@@ -759,6 +1633,18 @@ def _post_button(action, name, value, label, async_action=False, status_target="
 
 def _display_name(value):
     return str(value or "").title().replace("'S", "'s")
+
+
+def _format_bytes(value):
+    try:
+        value = float(value or 0)
+    except (TypeError, ValueError):
+        value = 0
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024
+    return "0 B"
 
 
 def _e(value):

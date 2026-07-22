@@ -6,7 +6,8 @@ import urllib.request
 from datetime import datetime, timezone
 from html import escape
 
-from . import vision
+from . import live
+from . import tts, vision
 
 
 LOGGER = logging.getLogger(__name__)
@@ -23,37 +24,87 @@ class EventProcessor:
     def handle(self, event_type, payload):
         event_type = _clean(event_type)
         payload = payload if isinstance(payload, dict) else {}
-        if event_type in {"doorbell", "doorbell_video", "fridge", "vacuum", "ice_maker", "hvac", "broadcast", "chime", "pushover_test"}:
+        if event_type in {"doorbell", "doorbell_video", "doorbell_live_update", "fridge", "vacuum", "ice_maker", "hvac", "broadcast", "chime", "pushover_test", "voice_test"}:
             return getattr(self, f"_handle_{event_type}")(payload)
         return self._record(event_type, payload, False, f"Unknown Viper Core event type: {event_type}")
 
     def _handle_doorbell(self, payload):
-        door = _clean(payload.get("door") or payload.get("source") or "front")
+        door = _door_key(payload.get("door") or payload.get("source") or "front")
         action = _clean(payload.get("action") or payload.get("event") or "pressed")
         effective_config = self.control_state.effective_config(self.config) if self.control_state else self.config
         key = f"doorbell:{door}"
-        if self._is_duplicate(key, seconds=getattr(effective_config, "doorbell_dedupe_seconds", 30)):
-            return self._record("doorbell", payload, True, f"Ignored duplicate {_title(door)} door event from {action}.", duplicate=True)
-        if self.control_state and not self.control_state.public_state().get("armed", True):
-            return self._record("doorbell", payload, True, f"Ignored {door} doorbell {action}; Viper is disarmed.")
-        message = vision.describe_doorbell(effective_config, self.ha, door)
+        is_test = _payload_bool(payload.get("test", False))
+        if not is_test and self._is_duplicate(key, seconds=getattr(effective_config, "doorbell_dedupe_seconds", 30)):
+            return self._record("doorbell", payload, True, f"Ignored duplicate {_door_label(door)} event from {action}.", duplicate=True)
+        if not is_test and self.control_state and not self.control_state.public_state().get("armed", True):
+            return self._record("doorbell", payload, True, f"Ignored {_door_label(door).lower()} {action}; Viper is disarmed.")
+        mode = str(getattr(effective_config, "doorbell_video_mode", "fast") or "fast").lower()
+        if mode == "live":
+            seconds = getattr(effective_config, "doorbell_live_video_seconds", 30)
+            session_id = live.create_live_session(door)
+            thread = threading.Thread(
+                target=self._background_true_live_doorbell,
+                args=(door, seconds, False, session_id),
+                daemon=True,
+            )
+            thread.start()
+            message = f"{_door_label(door)} live doorbell stream is starting."
+            live_url = _doorbell_live_url(effective_config, door, session_id)
+        else:
+            message = vision.describe_doorbell(effective_config, self.ha, door)
+            live_url = _doorbell_live_url(effective_config, door)
         if not message:
-            message = f"{_title(door)} doorbell {action.replace('_', ' ')}."
-        self._notify("Viper Doorbell", message, self.config.doorbell_speaker_service, "doorbell", "doorbell", payload)
-        self._maybe_start_video_followup(door, message, effective_config, payload)
-        return self._record("doorbell", payload, True, message)
+            message = f"{_door_label(door)}bell {action.replace('_', ' ')}."
+        else:
+            message = _door_alert_message(door, message)
+        self._notify(
+            _doorbell_title(door),
+            message,
+            self.config.doorbell_speaker_service,
+            "doorbell",
+            "doorbell",
+            {**payload, "door": door, "live_url": live_url},
+            speak=mode != "live",
+        )
+        if mode != "live":
+            self._maybe_start_video_followup(door, message, effective_config, payload)
+        return self._record("doorbell", {**payload, "door": door}, True, message)
+
+    def _background_true_live_doorbell(self, door, seconds, all_speakers=False, session_id=""):
+        try:
+            for _item in live.gemini_true_live_doorbell_events(self.config, self.ha, self.control_state, self.handle, door, seconds, True, all_speakers, session_id=session_id):
+                pass
+        except Exception:
+            LOGGER.exception("Automatic true live doorbell narration failed.")
 
     def _handle_doorbell_video(self, payload):
-        door = _clean(payload.get("door") or payload.get("source") or "front")
+        door = _door_key(payload.get("door") or payload.get("source") or "front")
         seconds = payload.get("seconds")
         mode = _clean(payload.get("mode") or "manual")
         effective_config = self.control_state.effective_config(self.config) if self.control_state else self.config
         message = vision.describe_live_doorbell(effective_config, self.ha, door, seconds=seconds, mode=mode)
         if not message:
-            message = f"{_title(door)} live video did not return a description."
-        spoken = f"{_title(door)} live video: {message}"
-        self._notify("Viper Doorbell Video", spoken, self.config.doorbell_speaker_service, "doorbell", "doorbell_video", payload)
-        return self._record("doorbell_video", payload, True, spoken)
+            message = f"{_door_label(door)} live video did not return a description."
+            spoken = message
+        else:
+            spoken = f"{_door_label(door)} live video: {_door_specific_text(door, message)}"
+        self._notify(f"{_doorbell_title(door)} Video", spoken, self.config.doorbell_speaker_service, "doorbell", "doorbell_video", {**payload, "door": door})
+        return self._record("doorbell_video", {**payload, "door": door}, True, spoken)
+
+    def _handle_doorbell_live_update(self, payload):
+        door = _door_key(payload.get("door") or "front")
+        message = _door_alert_message(door, payload.get("message") or "")
+        if not message:
+            return self._record("doorbell_live_update", {**payload, "door": door}, False, "Live doorbell update ignored: no message provided.")
+        if not self.ha.available():
+            return self._record("doorbell_live_update", {**payload, "door": door}, False, "Live doorbell update skipped: Home Assistant is not available.")
+        if self.control_state and self.control_state.public_state().get("global_mute"):
+            return self._record("doorbell_live_update", {**payload, "door": door}, True, "Live doorbell update skipped because global mute is on.")
+        category = "all" if _payload_bool(payload.get("all_speakers", False)) else "doorbell"
+        result = self._speak(_doorbell_title(door), message, category)
+        if result and result.get("error"):
+            return self._record("doorbell_live_update", {**payload, "door": door}, False, f"Live doorbell update speech failed: {result['error']}")
+        return self._record("doorbell_live_update", {**payload, "door": door}, True, message)
 
     def _handle_fridge(self, payload):
         appliance = _clean(payload.get("appliance") or payload.get("source") or "fridge")
@@ -71,10 +122,10 @@ class EventProcessor:
 
     def _maybe_start_video_followup(self, door, first_message, effective_config, payload):
         mode = str(getattr(effective_config, "doorbell_video_mode", "fast") or "fast").lower()
-        if mode in {"fast", "manual"}:
+        if mode in {"fast", "manual", "live"}:
             return
         if mode == "smart" and not vision.description_needs_live_followup(first_message):
-            self._record("doorbell_video", {**payload, "door": door, "mode": mode}, True, "Smart live video follow-up skipped; still image was clear.")
+            self._record("doorbell_video", {**payload, "door": door, "mode": mode}, True, "Smart live video follow-up skipped; first RTSP pass was clear.")
             return
         thread = threading.Thread(
             target=self._background_doorbell_video,
@@ -154,7 +205,20 @@ class EventProcessor:
             return self._record("pushover_test", payload, False, f"Pushover test failed: {exc}")
         return self._record("pushover_test", payload, True, "Pushover test sent.")
 
-    def _notify(self, title, message, speaker_service, category, event_type="", payload=None):
+    def _handle_voice_test(self, payload):
+        message = str(payload.get("message") or "Viper Core voice test is working.").strip()
+        if not message:
+            return self._record("voice_test", payload, False, "Voice test ignored: no message provided.")
+        if not self.ha.available():
+            return self._record("voice_test", payload, False, "Voice test failed: Home Assistant is not available.")
+        if self.control_state and self.control_state.public_state().get("global_mute"):
+            return self._record("voice_test", payload, True, "Voice test skipped because global mute is on.")
+        result = self._speak("Viper Voice Test", message, "utilities", include_alexa=False)
+        if result.get("error"):
+            return self._record("voice_test", payload, False, f"Voice test failed: {result['error']}")
+        return self._record("voice_test", payload, True, message)
+
+    def _notify(self, title, message, speaker_service, category, event_type="", payload=None, speak=True):
         event_payload = payload if isinstance(payload, dict) else {}
         if not self.ha.available():
             LOGGER.warning("Skipping HA notification because HA is not configured: %s", message)
@@ -173,21 +237,29 @@ class EventProcessor:
             except Exception as fallback_exc:
                 LOGGER.warning("Fallback persistent notification failed: %s", fallback_exc)
         effective_config = self.control_state.effective_config(self.config) if self.control_state else self.config
+        push_url = str(event_payload.get("live_url") or "").strip()
+        push_url_title = "Open Live Doorbell" if push_url else ""
         if self.config.pushover_service and _push_allowed(event_type):
             try:
-                self.ha.call_service(self.config.pushover_service, {"title": title, "message": message})
+                payload = {"title": title, "message": message}
+                if push_url:
+                    payload.update({"url": push_url, "url_title": push_url_title})
+                self.ha.call_service(self.config.pushover_service, payload)
+                LOGGER.info("Pushover service sent for %s.", event_type or category)
             except Exception as exc:
                 LOGGER.warning("Pushover service failed: %s", exc)
         if _push_allowed(event_type) and getattr(effective_config, "pushover_user_key", "") and getattr(effective_config, "pushover_api_token", ""):
             try:
-                _send_pushover(effective_config.pushover_api_token, effective_config.pushover_user_key, title, message)
+                _send_pushover(effective_config.pushover_api_token, effective_config.pushover_user_key, title, message, url=push_url, url_title=push_url_title)
+                LOGGER.info("Direct Pushover sent for %s.", event_type or category)
             except Exception as exc:
                 LOGGER.warning("Direct Pushover failed: %s", exc)
         chime_played = self._play_event_chime(event_type, event_payload, category)
         if event_type == "fridge" and chime_played:
             LOGGER.info("Skipping refrigerator speech because chime handled %s.", message)
             return
-        self._speak(title, message, category)
+        if speak:
+            self._speak(title, message, category)
 
     def _play_event_chime(self, event_type, payload, category):
         if not self.control_state:
@@ -203,7 +275,7 @@ class EventProcessor:
         url = self._chime_url(chime)
         media_source = _chime_media_source(chime)
         if route_targets["sonos"] and not url:
-            LOGGER.warning("Cannot play chime %s on direct Sonos because external_base_url is not configured.", chime)
+            LOGGER.warning("Cannot play chime %s on direct Sonos because speaker_base_url or external_base_url is not configured.", chime)
         sent = False
         for target in route_targets["sonos"] if url else []:
             try:
@@ -224,6 +296,20 @@ class EventProcessor:
                 sent = True
             except Exception as exc:
                 LOGGER.warning("HA chime playback failed: %s", exc)
+                if url:
+                    try:
+                        self.ha.call_service(
+                            "media_player/play_media",
+                            {
+                                "entity_id": target,
+                                "media_content_id": url,
+                                "media_content_type": _chime_media_type(chime),
+                            },
+                        )
+                        LOGGER.info("Played chime %s on %s using direct URL fallback.", chime, target)
+                        sent = True
+                    except Exception as fallback_exc:
+                        LOGGER.warning("HA chime direct URL fallback failed: %s", fallback_exc)
         if sent:
             LOGGER.info(
                 "Sent chime %s to %s Home Assistant speaker(s) and %s Sonos speaker(s).",
@@ -237,12 +323,12 @@ class EventProcessor:
 
     def _chime_url(self, chime):
         effective_config = self.control_state.effective_config(self.config) if self.control_state else self.config
-        base = effective_config.external_base_url
+        base = _speaker_media_base_url(effective_config)
         if not base:
             return ""
         return f"{base.rstrip('/')}/chimes/{urllib.parse.quote(str(chime), safe='')}"
 
-    def _speak(self, title, message, category):
+    def _speak(self, title, message, category, include_alexa=True):
         if not self.ha.available():
             return
         route_targets = self._route_targets(category)
@@ -256,7 +342,10 @@ class EventProcessor:
             len(sonos_targets),
             len(alexa_targets),
         )
-        if self.config.tts_service and tts_targets:
+        ai_tts = self._speak_with_ai_tts(message, route_targets)
+        ai_tts_handled = ai_tts.get("handled", False)
+        ai_tts_sent = ai_tts.get("sent", False)
+        if self.config.tts_service and tts_targets and not ai_tts_handled:
             try:
                 self.ha.call_service(
                     self.config.tts_service,
@@ -264,7 +353,7 @@ class EventProcessor:
                 )
             except Exception as exc:
                 LOGGER.warning("TTS service failed: %s", exc)
-        if sonos_targets:
+        if sonos_targets and not ai_tts_handled:
             try:
                 payload = self.ha.tts_get_url(message)
                 media_url = payload.get("url") if isinstance(payload, dict) else ""
@@ -274,7 +363,7 @@ class EventProcessor:
                     _play_sonos_url(target, media_url)
             except Exception as exc:
                 LOGGER.warning("Direct Sonos playback failed: %s", exc)
-        if self.config.alexa_notify_service and alexa_targets:
+        if include_alexa and self.config.alexa_notify_service and alexa_targets:
             try:
                 self.ha.call_service(
                     self.config.alexa_notify_service,
@@ -287,6 +376,51 @@ class EventProcessor:
                 )
             except Exception as exc:
                 LOGGER.warning("Alexa announce failed: %s", exc)
+        return ai_tts
+
+    def _speak_with_ai_tts(self, message, route_targets):
+        effective_config = self.control_state.effective_config(self.config) if self.control_state else self.config
+        engine = str(getattr(effective_config, "tts_engine", "") or "").lower()
+        if engine not in {"gemini", "openai"}:
+            return {"handled": False, "sent": False, "error": ""}
+        settings = getattr(effective_config, "__dict__", {})
+        try:
+            tts.cleanup_old_tts()
+            if engine == "openai":
+                audio = tts.generate_openai_tts(message, settings)
+            else:
+                audio = tts.generate_gemini_tts(message, settings)
+        except Exception as exc:
+            LOGGER.warning("%s TTS failed; not falling back to Home Assistant TTS because AI TTS is selected: %s", engine.title(), exc)
+            return {"handled": True, "sent": False, "error": f"{engine.title()} TTS failed: {exc}"}
+        filename = audio.get("filename", "")
+        LOGGER.info("Generated %s TTS file %s.", engine.title(), filename or "(unknown)")
+        sent = False
+        for target in route_targets["ha"]:
+            try:
+                self.ha.call_service(
+                    "media_player/play_media",
+                    {
+                        "entity_id": target,
+                        "media_content_id": audio["media_source"],
+                        "media_content_type": audio["mime_type"],
+                    },
+                )
+                sent = True
+                LOGGER.info("Sent %s TTS file %s to Home Assistant speaker %s.", engine.title(), filename or "(unknown)", target)
+            except Exception as exc:
+                LOGGER.warning("%s TTS HA playback failed for %s: %s", engine.title(), target, exc)
+        url = tts.media_url(filename, _speaker_media_base_url(effective_config))
+        for target in route_targets["sonos"] if url else []:
+            try:
+                _play_sonos_url(target, url)
+                sent = True
+                LOGGER.info("Sent %s TTS file %s to direct Sonos %s.", engine.title(), filename or "(unknown)", target)
+            except Exception as exc:
+                LOGGER.warning("%s TTS direct Sonos playback failed for %s: %s", engine.title(), target, exc)
+        if sent:
+            tts.delete_tts_later(filename)
+        return {"handled": True, "sent": sent, "error": "" if sent else f"{engine.title()} TTS generated audio, but no enabled compatible speakers could play it."}
 
     def _route_targets(self, category):
         if self.control_state:
@@ -375,36 +509,83 @@ def _chime_media_source(filename):
     return f"media-source://media_source/local/viper_core_chimes/{urllib.parse.quote(str(filename or ''), safe='')}"
 
 
-def _play_sonos_url(host, media_url):
+def _play_sonos_url(
+    host,
+    media_url,
+    tolerate_set_timeout=False,
+    set_timeout=8,
+    radio_title="",
+    tolerate_play_timeout=False,
+    play_timeout=8,
+):
     host = str(host or "").strip()
     media_url = str(media_url or "").strip()
     if not host or not media_url:
         return
     endpoint = f"http://{host}:1400/MediaRenderer/AVTransport/Control"
-    escaped_url = escape(media_url, quote=True)
-    _sonos_soap(
-        endpoint,
-        "SetAVTransportURI",
-        (
-            '<u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
-            "<InstanceID>0</InstanceID>"
-            f"<CurrentURI>{escaped_url}</CurrentURI>"
-            "<CurrentURIMetaData></CurrentURIMetaData>"
-            "</u:SetAVTransportURI>"
-        ),
-    )
-    _sonos_soap(
-        endpoint,
-        "Play",
-        (
-            '<u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
-            "<InstanceID>0</InstanceID><Speed>1</Speed>"
-            "</u:Play>"
-        ),
-    )
+    current_uri = _sonos_radio_uri(media_url) if radio_title else media_url
+    escaped_url = escape(current_uri, quote=True)
+    metadata = _sonos_radio_metadata(media_url, radio_title) if radio_title else ""
+    try:
+        _sonos_soap(
+            endpoint,
+            "SetAVTransportURI",
+            (
+                '<u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
+                "<InstanceID>0</InstanceID>"
+                f"<CurrentURI>{escaped_url}</CurrentURI>"
+                f"<CurrentURIMetaData>{metadata}</CurrentURIMetaData>"
+                "</u:SetAVTransportURI>"
+            ),
+            timeout=set_timeout,
+        )
+    except Exception:
+        if not tolerate_set_timeout:
+            raise
+        LOGGER.warning("Sonos %s live relay SetURI timed out after %ss for %s; sending Play anyway.", host, set_timeout, media_url)
+    try:
+        _sonos_soap(
+            endpoint,
+            "Play",
+            (
+                '<u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
+                "<InstanceID>0</InstanceID><Speed>1</Speed>"
+                "</u:Play>"
+            ),
+            timeout=play_timeout,
+        )
+    except Exception:
+        if not tolerate_play_timeout:
+            raise
+        LOGGER.warning("Sonos %s live relay Play timed out after %ss for %s; checking transport state separately.", host, play_timeout, media_url)
 
 
-def _sonos_soap(endpoint, action, body):
+def _sonos_radio_metadata(media_url, title):
+    escaped_url = escape(str(media_url or ""), quote=True)
+    escaped_title = escape(str(title or "Viper Live Audio"), quote=True)
+    didl = (
+        '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" '
+        'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
+        'xmlns:r="urn:schemas-rinconnetworks-com:metadata-1-0/" '
+        'xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/">'
+        '<item id="R:0/0/0" parentID="R:0/0" restricted="true">'
+        f"<dc:title>{escaped_title}</dc:title>"
+        "<upnp:class>object.item.audioItem.audioBroadcast</upnp:class>"
+        f'<res protocolInfo="http-get:*:audio/mpeg:*">{escaped_url}</res>'
+        "</item>"
+        "</DIDL-Lite>"
+    )
+    return escape(didl, quote=True)
+
+
+def _sonos_radio_uri(media_url):
+    text = str(media_url or "").strip()
+    if text.startswith("x-rincon-mp3radio://"):
+        return text
+    return f"x-rincon-mp3radio://{text}"
+
+
+def _sonos_soap(endpoint, action, body, timeout=8):
     envelope = (
         '<?xml version="1.0" encoding="utf-8"?>'
         '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
@@ -421,19 +602,21 @@ def _sonos_soap(endpoint, action, body):
             "SOAPACTION": f'"urn:schemas-upnp-org:service:AVTransport:1#{action}"',
         },
     )
-    with urllib.request.urlopen(request, timeout=8) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         response.read()
 
 
-def _send_pushover(token, user, title, message):
-    payload = urllib.parse.urlencode(
-        {
-            "token": str(token or ""),
-            "user": str(user or ""),
-            "title": str(title or "Viper Core"),
-            "message": str(message or ""),
-        }
-    ).encode("utf-8")
+def _send_pushover(token, user, title, message, url="", url_title=""):
+    data = {
+        "token": str(token or ""),
+        "user": str(user or ""),
+        "title": str(title or "Viper Core"),
+        "message": str(message or ""),
+    }
+    if url:
+        data["url"] = str(url)
+        data["url_title"] = str(url_title or "Open Live Doorbell")
+    payload = urllib.parse.urlencode(data).encode("utf-8")
     request = urllib.request.Request(
         "https://api.pushover.net/1/messages.json",
         data=payload,
@@ -448,12 +631,73 @@ def _clean(value):
     return str(value or "").strip().lower().replace(" ", "_").replace("-", "_")
 
 
+def _payload_bool(value):
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "on", "yes", "enabled"}
+    return bool(value)
+
+
 def _title(value):
     return str(value or "").replace("_", " ").title()
 
 
+def _door_key(value):
+    text = _clean(value)
+    return "back" if text.startswith("back") else "front"
+
+
+def _door_label(door):
+    return "Back door" if _door_key(door) == "back" else "Front door"
+
+
+def _doorbell_title(door):
+    return "Viper Back Doorbell" if _door_key(door) == "back" else "Viper Front Doorbell"
+
+
+def _doorbell_live_url(config, door, session_id=""):
+    base = str(getattr(config, "external_base_url", "") or "").strip().rstrip("/")
+    if not base:
+        return ""
+    if session_id:
+        return f"{base}/doorbell/session/{urllib.parse.quote(str(session_id), safe='')}"
+    query = urllib.parse.urlencode(
+        {
+            "page": "doorbells",
+            "live": _door_key(door),
+            "mode": "gemini_true_live",
+            "speak": "browser",
+        }
+    )
+    return f"{base}/?{query}"
+
+
+def _speaker_media_base_url(config):
+    base = str(getattr(config, "speaker_base_url", "") or "").strip().rstrip("/")
+    if base:
+        return base
+    base = str(getattr(config, "external_base_url", "") or "").strip().rstrip("/")
+    if base.startswith("http://100.") or base.startswith("https://100."):
+        return "http://homeassistant.local:8099"
+    return base
+
+
+def _door_specific_text(door, message):
+    text = str(message or "").strip()
+    if _door_key(door) == "back":
+        return text.replace("Front door", "Back door").replace("front door", "back door")
+    return text.replace("Back door", "Front door").replace("back door", "front door")
+
+
+def _door_alert_message(door, message):
+    text = _door_specific_text(door, message)
+    label = _door_label(door)
+    if text.lower().startswith(label.lower()):
+        return text
+    return f"{label}: {text}"
+
+
 def _push_allowed(event_type):
-    return _clean(event_type) not in {"fridge"}
+    return _clean(event_type) in {"doorbell", "doorbell_video"}
 
 
 def _parse_ha_time(value):

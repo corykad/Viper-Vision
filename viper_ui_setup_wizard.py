@@ -1454,7 +1454,7 @@ class HomeAssistantSetupDialog(wx.Dialog):
             doorbell_sizer,
             doorbell_page,
             "Doorbell Vision advanced setup instructions",
-            "Choose Home Assistant trigger entities and live RTSP URLs for each door. Use Ring-MQTT discovery, a verified manual URL, or an existing saved URL. Home Assistant camera snapshot entities are not live video streams.",
+            "Choose Home Assistant trigger entities and live RTSP URLs for each door. Use Ring-MQTT discovery, a verified manual URL, or an existing saved RTSP URL.",
         )
         add_page_intro(
             ring_sizer,
@@ -1548,7 +1548,7 @@ class HomeAssistantSetupDialog(wx.Dialog):
             doorbell_page,
             "Front door RTSP URL",
             doorbell_settings.get("configured_rtsp_front") or "",
-            description="Front door live RTSP URL. This must be current video, not a Home Assistant snapshot.",
+            description="Front door live RTSP URL from Ring-MQTT.",
         )
 
         self.rtsp_back_txt = add_text_row(
@@ -1556,7 +1556,7 @@ class HomeAssistantSetupDialog(wx.Dialog):
             doorbell_page,
             "Back door RTSP URL",
             doorbell_settings.get("configured_rtsp_back") or "",
-            description="Back door live RTSP URL. This must be current video, not a Home Assistant snapshot.",
+            description="Back door live RTSP URL from Ring-MQTT.",
         )
 
         self.front_trigger_choice = add_choice_row(
@@ -1757,7 +1757,7 @@ class HomeAssistantSetupDialog(wx.Dialog):
             value=(
                 "Advanced Home Assistant setup is for troubleshooting and manual edits. For a new installation, use the main Setup Wizard first. "
                 "This box reports connection results, Ring-MQTT stream tests, speaker discovery, and save status. "
-                "Doorbell live video URLs must come from Ring-MQTT discovery, manual entry, or existing saved config. Home Assistant camera snapshot entities are not live video streams."
+                "Doorbell video analysis uses RTSP URLs from Ring-MQTT discovery, manual entry, or existing saved config."
             ),
             style=wx.TE_MULTILINE | wx.TE_READONLY,
             size=(-1, 110),
@@ -3781,7 +3781,7 @@ class HomeAssistantSetupDialog(wx.Dialog):
             if not (front_trigger or back_trigger):
                 lines.append("Choose the Home Assistant entity that changes when Ring motion or a doorbell press happens.")
             if not (front_rtsp or back_rtsp):
-                lines.append("Add a live RTSP URL from Ring-MQTT with Video Streaming. Home Assistant snapshots are too stale for doorbell AI.")
+                lines.append("Add a live RTSP URL from Ring-MQTT with Video Streaming.")
         else:
             lines.append("Likely status: Home Assistant does not expose Ring trigger entities yet.")
             lines.append("Install Mosquitto Broker and Ring-MQTT with Video Streaming. You may also install the normal Ring integration for Home Assistant trigger entities.")
@@ -4236,8 +4236,7 @@ class ViperSetupWizardDialog(wx.Dialog):
             "title": "Ring-MQTT Live Video",
             "body": (
                 "Step 3: install or check Mosquitto and Ring-MQTT with Video Streaming.\n\n"
-                "Home Assistant's normal Ring camera snapshots are not live enough for fast doorbell AI. "
-                "Ring-MQTT gives Viper live RTSP streams. Viper can install the apps, expose RTSP port 8554, and open the accessible Ring-MQTT login guide."
+                "Ring-MQTT gives Viper live RTSP streams for fast doorbell AI. Viper can install the apps, expose RTSP port 8554, and open the accessible Ring-MQTT login guide."
             ),
             "primary": "Install Or Open Ring-MQTT",
             "action": "ring_mqtt",

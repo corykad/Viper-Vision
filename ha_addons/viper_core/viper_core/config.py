@@ -30,9 +30,9 @@ class CoreConfig:
     speaker_targets: list = field(default_factory=list)
     external_base_url: str = ""
     gemini_api_key: str = ""
+    openai_api_key: str = ""
     gemini_vision_model: str = "gemini-3.5-flash"
-    front_door_camera_entity: str = "camera.front_door_snapshot"
-    back_door_camera_entity: str = "camera.back_door_snapshot"
+    openai_vision_model: str = "gpt-5.6-terra"
     fallback_ha_url: str = ""
     fallback_ha_token: str = ""
     supervisor_token: str = ""
@@ -66,9 +66,9 @@ class CoreConfig:
             "speaker_target_count": len(self.speaker_targets),
             "external_base_url_configured": bool(self.external_base_url),
             "gemini_vision_configured": bool(self.gemini_api_key),
+            "openai_configured": bool(self.openai_api_key),
             "gemini_vision_model": self.gemini_vision_model,
-            "front_door_camera_entity": self.front_door_camera_entity,
-            "back_door_camera_entity": self.back_door_camera_entity,
+            "openai_vision_model": self.openai_vision_model,
             "ha_mode": "supervisor" if self.supervisor_token else "fallback",
             "ha_url_configured": bool(self.ha_url),
             "ha_token_configured": bool(self.ha_token),
@@ -110,9 +110,9 @@ def load_config(options_path=OPTIONS_PATH):
             or DEFAULT_EXTERNAL_BASE_URL
         ).rstrip("/"),
         gemini_api_key=str(data.get("gemini_api_key") or os.environ.get("GEMINI_KEY") or ""),
+        openai_api_key=str(data.get("openai_api_key") or os.environ.get("OPENAI_API_KEY") or ""),
         gemini_vision_model=str(data.get("gemini_vision_model") or "gemini-3.5-flash").strip(),
-        front_door_camera_entity=str(data.get("front_door_camera_entity") or "camera.front_door_snapshot").strip(),
-        back_door_camera_entity=str(data.get("back_door_camera_entity") or "camera.back_door_snapshot").strip(),
+        openai_vision_model=str(data.get("openai_vision_model") or "gpt-5.6-terra").strip(),
         fallback_ha_url=str(data.get("fallback_ha_url") or "").rstrip("/"),
         fallback_ha_token=str(data.get("fallback_ha_token") or ""),
         supervisor_token=os.environ.get("SUPERVISOR_TOKEN", ""),

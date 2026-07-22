@@ -2,8 +2,10 @@ import unittest
 import asyncio
 import importlib
 import json
+import queue
 import sys
 import tempfile
+import time
 import zipfile
 import re
 from concurrent.futures import Future
@@ -6630,7 +6632,9 @@ class ViperReleaseTests(unittest.TestCase):
         self.assertIn('notebook.AddPage(doorbell_page, "Doorbell Vision")', main_text)
         self.assertIn('notebook.AddPage(ring_page, "Ring-MQTT Advanced")', main_text)
         self.assertIn('notebook.AddPage(finish_page, "Final Checks")', main_text)
-        self.assertIn("Home Assistant camera snapshot entities are not live video streams", main_text)
+        self.assertIn("Doorbell video analysis uses RTSP URLs", main_text)
+        self.assertNotIn("Home Assistant camera snapshot entities are not live video streams", main_text)
+        self.assertNotIn("Home Assistant snapshots are too stale", main_text)
         self.assertIn("Run Beginner Auto Setup", main_text)
 
     def test_release_checklist_exists(self):
@@ -7303,6 +7307,7 @@ Wireless:        No
             direct_sonos_targets=["192.168.4.34"],
             alexa_notify_service="notify.alexa_media",
             alexa_targets=["media_player.cory_s_sonos_beam"],
+            external_base_url="http://viper-core.local:8099",
         )
         fake_ha = FakeHa()
         processor = events_module.EventProcessor(cfg_obj, fake_ha)
@@ -7319,7 +7324,18 @@ Wireless:        No
         self.assertTrue(fridge["ok"])
         self.assertIn("Front doorbell pressed.", result["message"])
         self.assertIn("freezer is open", fridge["message"])
-        self.assertIn(("notify.pushover", {"title": "Viper Doorbell", "message": "Front doorbell pressed."}), fake_ha.calls)
+        self.assertIn(
+            (
+                "notify.pushover",
+                {
+                    "title": "Viper Front Doorbell",
+                    "message": "Front doorbell pressed.",
+                    "url": "http://viper-core.local:8099/?page=doorbells&live=front&mode=gemini_true_live&speak=browser",
+                    "url_title": "Open Live Doorbell",
+                },
+            ),
+            fake_ha.calls,
+        )
         self.assertIn(("tts.google_say", {"entity_id": ["media_player.entryway_speaker"], "message": "Front doorbell pressed."}), fake_ha.calls)
         self.assertIn(("tts_get_url", {"message": "Front doorbell pressed."}), fake_ha.calls)
         self.assertIn(("192.168.4.34", "http://homeassistant.local/api/tts_proxy/test.mp3"), sonos_calls)
@@ -7328,7 +7344,7 @@ Wireless:        No
                 "notify.alexa_media",
                 {
                     "message": "Front doorbell pressed.",
-                    "title": "Viper Doorbell",
+                    "title": "Viper Front Doorbell",
                     "target": ["media_player.cory_s_sonos_beam"],
                     "data": {"type": "announce"},
                 },
@@ -7362,7 +7378,86 @@ Wireless:        No
         with patch.object(events_module.vision, "describe_doorbell", return_value="A visitor is at the front door."):
             result = processor.handle("doorbell", {"door": "front", "action": "pressed"})
 
-        self.assertEqual(result["message"], "A visitor is at the front door.")
+        self.assertEqual(result["message"], "Front door: A visitor is at the front door.")
+
+    def test_viper_core_back_doorbell_labels_ai_alert_as_back_door(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        config_module = importlib.import_module("viper_core.config")
+        events_module = importlib.import_module("viper_core.events")
+
+        class FakeHa:
+            def __init__(self):
+                self.calls = []
+
+            def available(self):
+                return True
+
+            def call_service(self, service, payload):
+                self.calls.append((service, payload))
+                return []
+
+            def create_notification(self, *_args, **_kwargs):
+                return []
+
+            def tts_get_url(self, _message):
+                return {"url": "http://homeassistant.local/api/tts_proxy/test.mp3"}
+
+        fake_ha = FakeHa()
+        processor = events_module.EventProcessor(
+            config_module.CoreConfig(gemini_api_key="key", notification_service="persistent_notification.create", tts_service="tts.google_say", tts_targets=["media_player.entryway_speaker"]),
+            fake_ha,
+        )
+        with patch.object(events_module.vision, "describe_doorbell", return_value="A visitor is at the front door."):
+            result = processor.handle("doorbell", {"door": "back", "action": "pressed"})
+
+        self.assertEqual(result["message"], "Back door: A visitor is at the back door.")
+        self.assertIn(("persistent_notification.create", {"title": "Viper Back Doorbell", "message": "Back door: A visitor is at the back door."}), fake_ha.calls)
+        self.assertIn(("tts.google_say", {"entity_id": ["media_player.entryway_speaker"], "message": "Back door: A visitor is at the back door."}), fake_ha.calls)
+
+    def test_viper_core_pushover_is_doorbell_only(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        config_module = importlib.import_module("viper_core.config")
+        events_module = importlib.import_module("viper_core.events")
+
+        class FakeHa:
+            def __init__(self):
+                self.calls = []
+
+            def available(self):
+                return True
+
+            def call_service(self, service, payload):
+                self.calls.append((service, payload))
+                return []
+
+            def create_notification(self, title, message):
+                self.calls.append(("persistent_notification/create", {"title": title, "message": message}))
+
+        processor = events_module.EventProcessor(
+            config_module.CoreConfig(
+                notification_service="persistent_notification.create",
+                pushover_service="notify.pushover",
+                tts_service="",
+                alexa_notify_service="",
+            ),
+            FakeHa(),
+        )
+        with patch.object(events_module.vision, "describe_doorbell", return_value="Doorbell AI result."):
+            processor.handle("doorbell", {"door": "front", "action": "pressed"})
+        processor.handle("vacuum", {"event": "returning"})
+        processor.handle("ice_maker", {"action": "on"})
+        processor.handle("hvac", {"unit": "Office", "state": "offline"})
+        processor.handle("broadcast", {"message": "Utility message", "push": True})
+        processor.handle("fridge", {"appliance": "fridge", "state": "open"})
+
+        push_calls = [call for call in processor.ha.calls if call[0] == "notify.pushover"]
+        self.assertEqual(push_calls, [("notify.pushover", {"title": "Viper Front Doorbell", "message": "Front door: Doorbell AI result."})])
 
     def test_viper_core_live_video_turns_ring_stream_on_only_for_capture(self):
         root = Path(__file__).resolve().parents[1]
@@ -7404,6 +7499,91 @@ Wireless:        No
         self.assertEqual(fake_ha.calls[0], ("switch/turn_on", {"entity_id": "switch.front_door_live_stream"}))
         self.assertEqual(fake_ha.calls[-1], ("switch/turn_off", {"entity_id": "switch.front_door_live_stream"}))
 
+    def test_viper_core_openai_vision_omits_unsupported_temperature(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        vision_module = importlib.import_module("viper_core.vision")
+
+        captured = {}
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps({"output_text": "A person is at the door."}).encode("utf-8")
+
+        def fake_urlopen(request, timeout=0):
+            captured["payload"] = json.loads(request.data.decode("utf-8"))
+            return FakeResponse()
+
+        with patch.object(vision_module.urllib.request, "urlopen", side_effect=fake_urlopen):
+            result = vision_module.describe_image_with_openai(b"image", "image/jpeg", "Describe.", "key", "gpt-5.6-terra")
+
+        self.assertEqual(result, "A person is at the door.")
+        self.assertNotIn("temperature", captured["payload"])
+
+    def test_viper_core_doorbell_ai_uses_rtsp_not_snapshots(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        vision_module = importlib.import_module("viper_core.vision")
+
+        class FakeHa:
+            def available(self):
+                return True
+
+            def get_binary(self, path):
+                raise AssertionError(f"Snapshots must not be used: {path}")
+
+        config = type("Config", (), {
+            "openai_api_key": "key",
+            "ai_provider": "openai",
+            "openai_vision_model": "gpt-5.6-terra",
+            "front_door_stream_url": "rtsp://ring/front_live",
+            "front_door_live_stream_switch": "switch.front_door_live_stream",
+            "ai_description_styles": {},
+            "ai_custom_descriptions": {},
+        })()
+
+        with patch.object(vision_module.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+             patch.object(vision_module, "_prepare_live_stream", return_value={"entity_id": "", "turn_off_after": False}) as prepare, \
+             patch.object(vision_module, "_cleanup_live_stream") as cleanup, \
+             patch.object(vision_module, "_capture_stream_frames", return_value=[(b"frame", "image/jpeg")]) as capture, \
+             patch.object(vision_module, "describe_images_with_openai", return_value="Fresh RTSP result.") as describe:
+            result = vision_module.describe_doorbell(config, FakeHa(), "front")
+
+        self.assertEqual(result, "Fresh RTSP result.")
+        prepare.assert_called_once()
+        cleanup.assert_called_once()
+        capture.assert_called_once_with("rtsp://ring/front_live", 2)
+        describe.assert_called_once()
+
+    def test_viper_core_addon_config_does_not_expose_doorbell_snapshot_entities(self):
+        root = Path(__file__).resolve().parents[1]
+        config_text = (root / "ha_addons" / "viper_core" / "config.yaml").read_text(encoding="utf-8")
+        core_text = (
+            (root / "ha_addons" / "viper_core" / "viper_core" / "config.py").read_text(encoding="utf-8")
+            + "\n"
+            + (root / "ha_addons" / "viper_core" / "viper_core" / "control.py").read_text(encoding="utf-8")
+            + "\n"
+            + (root / "ha_addons" / "viper_core" / "viper_core" / "web_ui.py").read_text(encoding="utf-8")
+        )
+
+        for text in (config_text, core_text):
+            self.assertNotIn("front_door_camera_entity", text)
+            self.assertNotIn("back_door_camera_entity", text)
+            self.assertNotIn("camera.front_door_snapshot", text)
+            self.assertNotIn("camera.back_door_snapshot", text)
+            self.assertNotIn("Front Snapshot", text)
+            self.assertNotIn("Back Snapshot", text)
+
     def test_viper_core_live_video_leaves_already_running_ring_stream_on(self):
         root = Path(__file__).resolve().parents[1]
         addon_path = str(root / "ha_addons" / "viper_core")
@@ -7441,6 +7621,49 @@ Wireless:        No
 
         self.assertEqual(result, "Live result.")
         self.assertEqual(fake_ha.calls, [])
+
+    def test_viper_core_live_doorbell_streams_updates_and_can_speak(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        class FakeConfig:
+            pass
+
+        class FakeControlState:
+            def effective_config(self, config):
+                return config
+
+        spoken = []
+
+        def fake_event(event_type, payload):
+            spoken.append((event_type, payload))
+            return {"ok": True}
+
+        with patch.object(live_module.time, "monotonic", side_effect=[0, 0, 1, 6]), \
+             patch.object(live_module.vision, "describe_live_doorbell", return_value="A visitor is at the front door."):
+            updates = list(live_module.doorbell_live_events(FakeConfig(), object(), FakeControlState(), fake_event, "back", total_seconds=5, chunk_seconds=2, speak=True))
+
+        messages = [item["message"] for item in updates]
+        self.assertIn("Back door: A visitor is at the back door.", messages)
+        self.assertEqual(spoken, [("doorbell_live_update", {"door": "back", "message": "Back door: A visitor is at the back door.", "all_speakers": False})])
+
+    def test_viper_core_web_page_renders_live_doorbell_controls_on_doorbells_page(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        web_module = importlib.import_module("viper_core.web_ui")
+
+        html = web_module.render_page({"ok": True, "control": {"settings": {}}}, "doorbells")
+
+        self.assertIn("Manual Live Test", html)
+        self.assertIn("Test Front Live", html)
+        self.assertIn("Test Back Live", html)
+        self.assertIn("api/live/doorbell/", html)
+        self.assertNotIn('href="?page=live-doorbell"', html)
 
     def test_viper_core_control_state_routes_enabled_speakers(self):
         root = Path(__file__).resolve().parents[1]
@@ -7627,6 +7850,87 @@ Wireless:        No
             if state_path.exists():
                 state_path.unlink()
 
+    def test_viper_core_chime_falls_back_to_direct_url_when_media_source_fails(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        config_module = importlib.import_module("viper_core.config")
+        control_module = importlib.import_module("viper_core.control")
+        events_module = importlib.import_module("viper_core.events")
+
+        class FakeHa:
+            def __init__(self):
+                self.calls = []
+
+            def available(self):
+                return True
+
+            def call_service(self, service, payload):
+                self.calls.append((service, payload))
+                if payload.get("media_content_id", "").startswith("media-source://"):
+                    raise RuntimeError("HA media source failed")
+                return []
+
+        state_path = root / ".pytest_viper_core_chime_fallback_state.json"
+        try:
+            if state_path.exists():
+                state_path.unlink()
+            control_state = control_module.ControlState(state_path)
+            control_state.state["settings"]["external_base_url"] = "http://viper-core.local:8099"
+            control_state.state["settings"]["speaker_base_url"] = "http://192.168.4.36:8099"
+            control_state.state["chimes"]["events"]["front_doorbell"] = "front.mp3"
+            fake_ha = FakeHa()
+            processor = events_module.EventProcessor(
+                config_module.CoreConfig(tts_targets=["media_player.entryway_speaker"]),
+                fake_ha,
+                control_state,
+            )
+
+            with patch.object(control_state, "available_chimes", return_value=["front.mp3"]):
+                result = processor.handle("chime", {"filename": "front.mp3", "category": "doorbell"})
+
+            self.assertTrue(result["ok"])
+            self.assertIn(
+                (
+                    "media_player/play_media",
+                    {
+                        "entity_id": "media_player.entryway_speaker",
+                        "media_content_id": "http://192.168.4.36:8099/chimes/front.mp3",
+                        "media_content_type": "audio/mpeg",
+                    },
+                ),
+                fake_ha.calls,
+            )
+        finally:
+            if state_path.exists():
+                state_path.unlink()
+
+    def test_viper_core_speaker_media_url_avoids_tailscale_phone_url(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        config_module = importlib.import_module("viper_core.config")
+        control_module = importlib.import_module("viper_core.control")
+        events_module = importlib.import_module("viper_core.events")
+
+        state_path = root / ".pytest_viper_core_speaker_url_state.json"
+        try:
+            if state_path.exists():
+                state_path.unlink()
+            control_state = control_module.ControlState(state_path)
+            control_state.set_settings({"external_base_url": "http://100.98.109.89:8099"})
+            processor = events_module.EventProcessor(config_module.CoreConfig(), type("FakeHa", (), {"available": lambda self: True})(), control_state)
+
+            self.assertEqual(processor._chime_url("front.mp3"), "http://homeassistant.local:8099/chimes/front.mp3")
+
+            control_state.set_settings({"speaker_base_url": "http://192.168.4.36:8099"})
+            self.assertEqual(processor._chime_url("front.mp3"), "http://192.168.4.36:8099/chimes/front.mp3")
+        finally:
+            if state_path.exists():
+                state_path.unlink()
+
     def test_viper_core_chime_media_types_are_real_audio_types(self):
         root = Path(__file__).resolve().parents[1]
         addon_path = str(root / "ha_addons" / "viper_core")
@@ -7684,11 +7988,64 @@ Wireless:        No
                 "global_mute": False,
                 "speakers": {"office sonos": {"id": "192.168.4.34", "type": "sonos", "enabled": True, "doorbell": True, "fridge": True, "utilities": True}},
                 "chimes": {"available": ["front.mp3"], "events": {"front_doorbell": "front.mp3", "fridge_closed": "", "freezer_closed": ""}},
+                "vacuum_rooms": {
+                    "vacuum.cinderella": [
+                        {"name": "Kitchen", "label": "Kitchen (7)", "segment": 7, "map": "Current map"},
+                        {"name": "Living room", "label": "Living room (1)", "segment": 1, "map": "Current map"},
+                    ]
+                },
                 "settings": {
                     "front_door_stream_url": "rtsp://hidden/front",
                     "back_door_stream_url": "rtsp://hidden/back",
                     "doorbell_video_mode": "fast",
+                    "tts_engine": "gemini",
+                    "gemini_tts_voice": "Sulafat",
+                    "gemini_tts_speed": "normal",
+                    "ai_provider": "openai",
+                    "openai_configured": True,
+                    "openai_vision_model": "gpt-5.6-terra",
+                    "openai_tts_model": "gpt-4o-mini-tts",
+                    "openai_tts_voice": "coral",
+                    "openai_tts_speed": "normal",
                 },
+            },
+            "devices": {
+                "vacuum": {"entity_id": "vacuum.cinderella", "state": "docked", "ok": True, "attributes": {"fan_speed": "balanced", "fan_speed_list": ["quiet", "balanced", "max"]}},
+                "vacuum_controls": [
+                    {"entity_id": "vacuum.cinderella", "domain": "vacuum", "state": "docked", "friendly_name": "Cinderella", "attributes": {"fan_speed": None, "fan_speed_list": ["quiet", "balanced", "turbo", "max", "max_plus", "custom"]}},
+                    {"entity_id": "select.cinderella_mop_mode", "domain": "select", "state": "standard", "friendly_name": "Cinderella mop mode", "attributes": {"options": ["standard", "deep"]}},
+                    {"entity_id": "select.cinderella_dock_empty_mode", "domain": "select", "state": "smart", "friendly_name": "Cinderella dock empty mode", "attributes": {"options": ["unknown", "smart", "light", "balanced", "max"]}},
+                    {"entity_id": "number.cinderella_water_flow", "domain": "number", "state": "2", "friendly_name": "Cinderella water flow", "attributes": {"min": 1, "max": 3, "step": 1}},
+                    {"entity_id": "button.cinderella_empty_dustbin", "domain": "button", "state": "unknown", "friendly_name": "Cinderella empty dustbin", "attributes": {}},
+                ],
+            },
+            "ha_status": {
+                "system": {
+                    "uptime": "1d 2h 3m",
+                    "cpu": {"cores": 4, "speed_mhz": 1800.0, "model": "Test CPU"},
+                    "memory": {"used": 536870912, "total": 1073741824, "used_percent": 50.0},
+                    "load_average": {"one": 0.1, "five": 0.2, "fifteen": 0.3},
+                    "process": {"pid": 123, "memory": 33554432},
+                },
+                "home_assistant": {
+                    "api": {"ok": True, "message": "Home Assistant API is reachable.", "latency_ms": 34},
+                    "config": {"version": "2026.7.1", "time_zone": "America/New_York"},
+                },
+                "storage": [
+                    {"label": "Add-on Data", "path": "/data", "ok": True, "used": 1048576, "free": 2097152, "total": 3145728, "used_percent": 33.3},
+                ],
+                "speakers": [
+                    {"name": "entry way speaker", "enabled": True, "type": "ha", "id": "media_player.entryway_speaker", "routes": "Doorbell, Fridge, Utilities", "state": "playing", "ok": True, "volume": 0.5, "muted": False},
+                    {"name": "office sonos", "enabled": True, "type": "sonos", "id": "192.168.4.34", "routes": "Doorbell, Fridge, Utilities", "state": "reachable", "ok": True, "latency_ms": 12},
+                ],
+                "entities": {
+                    "dependencies_message": "Required Home Assistant entities are ready.",
+                    "device_message": "Device status refreshed.",
+                    "dependency_entities": {
+                        "switch.refrigerator_cubed_ice": {"ok": True, "state": "off", "friendly_name": "Refrigerator Cubed ice"},
+                    },
+                },
+                "recent_issues": [{"event_type": "vacuum", "message": "Test warning.", "payload": {"event": "returning"}}],
             },
             "recent_events": [{"event_type": "doorbell", "message": "Front doorbell pressed."}],
         }
@@ -7699,11 +8056,54 @@ Wireless:        No
         self.assertIn("Speakers", html)
         self.assertIn("Recent Events", html)
 
+        ha_status = web_module.render_page(state, "ha-status")
+        self.assertIn("Home Assistant Status", ha_status)
+        self.assertIn("CPU", ha_status)
+        self.assertIn("Memory", ha_status)
+        self.assertIn("Add-on Data", ha_status)
+        self.assertIn("Speaker Health", ha_status)
+        self.assertIn("office sonos", ha_status.lower())
+        self.assertIn("Entity Health", ha_status)
+        self.assertIn("switch.refrigerator_cubed_ice", ha_status)
+        self.assertIn("Recent Issues", ha_status)
+
         doorbells = web_module.render_page(state, "doorbells")
         self.assertIn("Doorbell Tests", doorbells)
-        self.assertIn("Test Front Doorbell", doorbells)
-        self.assertIn("Test Front Live Video", doorbells)
-        self.assertIn("Test Back Live Video", doorbells)
+        self.assertIn("Still Image AI System", doorbells)
+        self.assertIn("Normal Doorbell Mode", doorbells)
+        self.assertIn("Still Image", doorbells)
+        self.assertIn("Live Narration", doorbells)
+        self.assertIn("Smart Still, Then Live If Unclear", doorbells)
+        self.assertIn("Prompt Editor", doorbells)
+        self.assertIn("Prompt Style", doorbells)
+        self.assertIn("Custom Prompt", doorbells)
+        self.assertIn("Advanced AI Settings", doorbells)
+        self.assertIn("Test Front Normal Flow", doorbells)
+        self.assertIn("Test Back Normal Flow", doorbells)
+        self.assertNotIn("Test Front Live Clip", doorbells)
+        self.assertNotIn("Test Back Live Clip", doorbells)
+        self.assertIn("Test Front Live", doorbells)
+        self.assertIn("Test Back Live", doorbells)
+        self.assertIn("data-hide-when-live", doorbells)
+        self.assertIn("data-show-when-live", doorbells)
+        self.assertIn('data-live-when="rolling"', doorbells)
+        self.assertIn("force_confirmation", doorbells)
+        self.assertIn("Describe the current scene immediately during tests", doorbells)
+        self.assertIn("Uses Gemini Live for both video understanding and live speech.", doorbells)
+        self.assertIn("Speaker Update Timing, Seconds", doorbells)
+        self.assertIn("live_speaker_chunk_seconds", doorbells)
+        self.assertIn('name="doorbell_live_video_seconds" type="number" min="25" max="120"', doorbells)
+        self.assertIn('id="live_total_seconds" type="number" min="25" max="120"', doorbells)
+        self.assertIn("params.get('live')", doorbells)
+        self.assertNotIn("Front Snapshot", doorbells)
+        self.assertNotIn("Back Snapshot", doorbells)
+        self.assertNotIn("front_door_camera_entity", doorbells)
+        self.assertNotIn("back_door_camera_entity", doorbells)
+        self.assertNotIn('name="ai_style_front_photo"', doorbells)
+        self.assertNotIn('name="ai_style_back_photo"', doorbells)
+        self.assertNotIn('name="ai_style_manual_video"', doorbells)
+        self.assertNotIn('name="ai_style_smart_video"', doorbells)
+        self.assertNotIn('name="ai_style_detailed_video"', doorbells)
         self.assertNotIn("rtsp://hidden/front", doorbells)
         self.assertNotIn("Front Door Stream URL", doorbells)
 
@@ -7736,6 +8136,38 @@ Wireless:        No
         speakers = web_module.render_page(state, "speakers")
         self.assertIn("office sonos", speakers.lower())
 
+        vacuum_controls = web_module.render_page(state, "vacuum-controls")
+        self.assertIn("Advanced Vacuum Controls", vacuum_controls)
+        self.assertIn("Set Suction Speed", vacuum_controls)
+        self.assertIn("max_plus", vacuum_controls)
+        self.assertIn("Dock Empty Mode", vacuum_controls)
+        self.assertIn("Empty Dock Now", vacuum_controls)
+        self.assertIn("Refresh Room Choices", vacuum_controls)
+        self.assertIn("Choose Rooms To Clean", vacuum_controls)
+        self.assertIn("Cleaning Job Mode", vacuum_controls)
+        self.assertIn("Vacuum Only", vacuum_controls)
+        self.assertIn("Kitchen", vacuum_controls)
+        self.assertIn("Living room", vacuum_controls)
+        self.assertIn("Cinderella mop mode", vacuum_controls)
+        self.assertNotIn("Cinderella dock empty mode", vacuum_controls)
+        self.assertIn("number.cinderella_water_flow", vacuum_controls)
+
+        voice = web_module.render_page(state, "voice")
+        self.assertIn("Voice Behavior", voice)
+        self.assertIn("Gemini TTS", voice)
+        self.assertIn("OpenAI TTS", voice)
+        self.assertIn("OpenAI Voice", voice)
+        self.assertIn("coral", voice)
+        self.assertIn("Speech Speed", voice)
+        self.assertIn("Very Fast", voice)
+        self.assertIn("Test Voice", voice)
+        self.assertIn('data-tts-engine="gemini"', voice)
+        self.assertIn('data-tts-engine="openai" hidden', voice)
+        self.assertIn("function updateVoiceEngineOptions()", voice)
+        self.assertIn("const selectedEngine", voice)
+        self.assertIn("getAttribute('formaction')", voice)
+        self.assertNotIn("submitter.formAction", voice)
+
     def test_viper_core_health_server_normalizes_ingress_paths(self):
         root = Path(__file__).resolve().parents[1]
         addon_path = str(root / "ha_addons" / "viper_core")
@@ -7744,8 +8176,50 @@ Wireless:        No
         health_module = importlib.import_module("viper_core.health_server")
 
         self.assertEqual(health_module._viper_path("/api/hassio_ingress/token/ui/chimes/test"), "/ui/chimes/test")
+        self.assertEqual(health_module._viper_path("/api/hassio_ingress/token/ui/voice/test"), "/ui/voice/test")
+        self.assertEqual(health_module._viper_path("/api/hassio_ingress/token/ui/voice/settings"), "/ui/voice/settings")
         self.assertEqual(health_module._viper_path("/api/hassio_ingress/token/chimes/ding.mp3"), "/chimes/ding.mp3")
+        self.assertEqual(health_module._viper_path("/api/hassio_ingress/token/tts/test.wav"), "/tts/test.wav")
+        self.assertEqual(health_module._viper_path("/api/hassio_ingress/token/live-audio/front-123.mp3"), "/live-audio/front-123.mp3")
         self.assertEqual(health_module._viper_path("/ui/chimes/test"), "/ui/chimes/test")
+        self.assertEqual(health_module._viper_path("/ui/voice/test"), "/ui/voice/test")
+
+    def test_viper_core_doorbell_session_page_shows_replay_details(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        health_module = importlib.import_module("viper_core.health_server")
+        live_module = importlib.import_module("viper_core.live")
+
+        session = live_module.create_live_session("front")
+        live_module._update_live_session(
+            session,
+            status="replay",
+            audio_url="http://viper-core.local:8099/tts/replay.wav",
+            message="Front door: A visitor left.",
+            completed_at=2000,
+            expires_at=5600,
+            speaker_chunks=3,
+            live_audio_url="http://viper-core.local:8099/live-audio/front-123.mp3",
+            live_audio_targets=2,
+            last_speaker_result="Played live audio chunk 3 on 2 speaker target(s) in 120ms.",
+        )
+
+        original_localtime = time.localtime
+        with patch.object(health_module.time, "time", return_value=3800), \
+             patch.object(health_module.time, "localtime", side_effect=lambda value: original_localtime(value)):
+            html = health_module._doorbell_session_page(session)
+
+        self.assertIn("Front Door Narration Replay", html)
+        self.assertIn("Status:", html)
+        self.assertIn("Live audio stream:", html)
+        self.assertIn("Live stream speaker targets:", html)
+        self.assertIn("Speaker chunks:", html)
+        self.assertIn("Played live audio chunk 3 on 2 speaker target(s)", html)
+        self.assertIn("Replay expires:", html)
+        self.assertIn("in about 30 minutes", html)
+        self.assertIn("http://viper-core.local:8099/tts/replay.wav", html)
 
     def test_viper_core_control_api_sends_hvac_and_vacuum_commands(self):
         root = Path(__file__).resolve().parents[1]
@@ -7757,18 +8231,48 @@ Wireless:        No
         class FakeHa:
             def __init__(self):
                 self.calls = []
+                self.states = {
+                    "vacuum.cinderella": {"state": "docked", "attributes": {"friendly_name": "Cinderella", "fan_speed": "balanced", "fan_speed_list": ["quiet", "balanced", "max"]}},
+                    "select.cinderella_mop_mode": {"state": "standard", "attributes": {"friendly_name": "Cinderella mop mode", "options": ["standard", "deep"]}},
+                    "select.cinderella_dock_empty_mode": {"state": "smart", "attributes": {"friendly_name": "Cinderella dock empty mode", "options": ["unknown", "smart", "light", "balanced", "max"]}},
+                    "select.cinderella_mop_intensity": {"state": "medium", "attributes": {"friendly_name": "Cinderella mop intensity", "options": ["off", "medium", "high"]}},
+                    "number.cinderella_water_flow": {"state": "2", "attributes": {"friendly_name": "Cinderella water flow", "min": 1, "max": 3, "step": 1}},
+                }
 
             def available(self):
                 return True
 
-            def call_service(self, service, payload):
+            def call_service(self, service, payload, return_response=False):
                 self.calls.append((service, payload))
+                entity_id = payload.get("entity_id")
+                if service == "roborock/get_maps":
+                    return {
+                        "service_response": {
+                            entity_id: {
+                                "maps": [
+                                    {"name": "", "rooms": {"1": "Living room", "7": "Kitchen"}}
+                                ]
+                            }
+                        }
+                    }
+                if service == "vacuum/send_command" and payload.get("command") == "set_dust_collection_mode":
+                    mode_map = {0: "smart", 1: "light", 2: "balanced", 4: "max"}
+                    self.states["select.cinderella_dock_empty_mode"]["state"] = mode_map.get((payload.get("params") or {}).get("mode"), "unknown")
+                if service == "vacuum/set_fan_speed" and entity_id in self.states:
+                    self.states[entity_id]["attributes"]["fan_speed"] = payload.get("fan_speed")
+                elif service == "select/select_option" and entity_id in self.states:
+                    self.states[entity_id]["state"] = payload.get("option")
+                elif service == "number/set_value" and entity_id in self.states:
+                    self.states[entity_id]["state"] = str(payload.get("value"))
                 return []
 
             def get_state(self, entity_id):
-                if entity_id == "vacuum.cinderella":
-                    return {"state": "docked", "attributes": {"friendly_name": "Cinderella"}}
+                if entity_id in self.states:
+                    return self.states[entity_id]
                 return {"state": "cool", "attributes": {"temperature": 70, "fan_mode": "auto", "swing_mode": "vertical"}}
+
+            def get_states(self):
+                return [dict(value, entity_id=entity_id) for entity_id, value in self.states.items()]
 
         state_path = root / ".pytest_viper_core_control_api_state.json"
         try:
@@ -7783,14 +8287,303 @@ Wireless:        No
                 "temperature": "68",
             })
             vacuum = api.handle_post("/api/control/vacuum", {"action": "dock"})
+            suction = api.handle_post("/api/control/vacuum/entity", {"entity_id": "vacuum.cinderella", "fan_speed": "max"})
+            empty = api.handle_post("/api/control/vacuum/entity", {"entity_id": "vacuum.cinderella", "command": "app_start_collect_dust"})
+            select = api.handle_post("/api/control/vacuum/entity", {"entity_id": "select.cinderella_mop_mode", "option": "deep"})
+            dock_mode = api.handle_post("/api/control/vacuum/entity", {"entity_id": "select.cinderella_dock_empty_mode", "option": "max"})
+            number = api.handle_post("/api/control/vacuum/entity", {"entity_id": "number.cinderella_water_flow", "value": "3"})
+            room_refresh = api.handle_post("/api/control/vacuum/rooms", {"entity_id": "vacuum.cinderella"})
+            rooms = api.handle_post("/api/control/vacuum/room_clean", {"segments": ["16", "17"], "repeat": "2", "vacuum_cleaning_mode": "vacuum_only"})
             devices = api.device_status()
 
             self.assertTrue(hvac["ok"])
             self.assertTrue(vacuum["ok"])
+            self.assertTrue(suction["ok"])
+            self.assertTrue(suction["confirmed"])
+            self.assertTrue(empty["ok"])
+            self.assertTrue(select["ok"])
+            self.assertTrue(select["confirmed"])
+            self.assertTrue(dock_mode["ok"])
+            self.assertTrue(dock_mode["confirmed"])
+            self.assertTrue(number["ok"])
+            self.assertTrue(number["confirmed"])
+            self.assertTrue(room_refresh["ok"])
+            self.assertEqual([room["name"] for room in room_refresh["rooms"]], ["Kitchen", "Living room"])
+            self.assertTrue(rooms["ok"])
+            self.assertEqual(rooms["mode"], "vacuum_only")
             self.assertIn(("climate/set_temperature", {"entity_id": "climate.office_heat_pump_alexa", "hvac_mode": "cool", "temperature": 68.0}), fake_ha.calls)
             self.assertIn(("vacuum/return_to_base", {"entity_id": "vacuum.cinderella"}), fake_ha.calls)
+            self.assertIn(("vacuum/set_fan_speed", {"entity_id": "vacuum.cinderella", "fan_speed": "max"}), fake_ha.calls)
+            self.assertIn(("vacuum/send_command", {"entity_id": "vacuum.cinderella", "command": "app_start_collect_dust"}), fake_ha.calls)
+            self.assertIn(("select/select_option", {"entity_id": "select.cinderella_mop_mode", "option": "deep"}), fake_ha.calls)
+            self.assertIn(("vacuum/send_command", {"entity_id": "vacuum.cinderella", "command": "set_dust_collection_mode", "params": {"mode": 4}}), fake_ha.calls)
+            self.assertIn(("number/set_value", {"entity_id": "number.cinderella_water_flow", "value": 3.0}), fake_ha.calls)
+            self.assertIn(("roborock/get_maps", {"entity_id": "vacuum.cinderella"}), fake_ha.calls)
+            self.assertIn(("select/select_option", {"entity_id": "select.cinderella_mop_intensity", "option": "off"}), fake_ha.calls)
+            self.assertIn(("vacuum/send_command", {"entity_id": "vacuum.cinderella", "command": "app_segment_clean", "params": [{"segments": [16, 17], "repeat": 2}]}), fake_ha.calls)
             self.assertEqual(devices["vacuum"]["state"], "docked")
+            self.assertTrue(devices["vacuum_controls"])
             self.assertTrue(devices["heat_pumps"])
+
+            settings = api.handle_post("/api/control/settings", {
+                "doorbell_video_mode": "live",
+                "ai_style_default": "custom",
+                "ai_custom_default": "Describe what matters most.",
+            })
+            self.assertTrue(settings["ok"])
+            saved = settings["state"]["settings"]
+            self.assertEqual(saved["doorbell_video_mode"], "live")
+            self.assertTrue(all(value == "custom" for value in saved["ai_description_styles"].values()))
+            self.assertTrue(all(value == "Describe what matters most." for value in saved["ai_custom_descriptions"].values()))
+        finally:
+            if state_path.exists():
+                state_path.unlink()
+
+    def test_viper_core_vacuum_control_reports_unconfirmed_state(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        control_module = importlib.import_module("viper_core.control")
+
+        class FakeHa:
+            def __init__(self):
+                self.calls = []
+
+            def call_service(self, service, payload):
+                self.calls.append((service, payload))
+                return []
+
+            def get_state(self, entity_id):
+                return {"state": "docked", "attributes": {"fan_speed": "quiet", "fan_speed_list": ["quiet", "max"]}}
+
+        state_path = root / ".pytest_viper_core_vacuum_unconfirmed_state.json"
+        original_timeout = control_module.VACUUM_CONFIRM_TIMEOUT_SECONDS
+        original_poll = control_module.VACUUM_CONFIRM_POLL_SECONDS
+        try:
+            control_module.VACUUM_CONFIRM_TIMEOUT_SECONDS = 0.01
+            control_module.VACUUM_CONFIRM_POLL_SECONDS = 0.01
+            if state_path.exists():
+                state_path.unlink()
+            fake_ha = FakeHa()
+            api = control_module.ControlApi(control_module.ControlState(state_path), fake_ha)
+            result = api.handle_post("/api/control/vacuum/entity", {"entity_id": "vacuum.cinderella", "fan_speed": "max"})
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["confirmed"])
+            self.assertIn("still reports", result["message"])
+            self.assertIn(("vacuum/set_fan_speed", {"entity_id": "vacuum.cinderella", "fan_speed": "max"}), fake_ha.calls)
+        finally:
+            control_module.VACUUM_CONFIRM_TIMEOUT_SECONDS = original_timeout
+            control_module.VACUUM_CONFIRM_POLL_SECONDS = original_poll
+            if state_path.exists():
+                state_path.unlink()
+
+    def test_viper_core_voice_settings_and_gemini_tts_playback(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        config_module = importlib.import_module("viper_core.config")
+        control_module = importlib.import_module("viper_core.control")
+        events_module = importlib.import_module("viper_core.events")
+
+        class FakeHa:
+            def __init__(self):
+                self.calls = []
+
+            def available(self):
+                return True
+
+            def call_service(self, service, payload):
+                self.calls.append((service, payload))
+                return []
+
+            def create_notification(self, *_args):
+                return []
+
+        state_path = root / ".pytest_viper_core_voice_state.json"
+        try:
+            if state_path.exists():
+                state_path.unlink()
+            control_state = control_module.ControlState(state_path)
+            state = control_state.set_settings({
+                "tts_engine": "openai",
+                "ai_provider": "openai",
+                "gemini_tts_voice": "Kore",
+                "gemini_tts_speed": "fast",
+                "gemini_tts_style": "firm and clear",
+                "gemini_tts_model": "gemini-3.1-flash-tts-preview",
+                "gemini_api_key": "key",
+                "openai_api_key": "openai-key",
+                "openai_vision_model": "gpt-5.6-terra",
+                "openai_tts_model": "gpt-4o-mini-tts",
+                "openai_tts_voice": "nova",
+                "openai_tts_speed": "fast",
+                "openai_tts_instructions": "bright and clear",
+            })
+            self.assertEqual(state["settings"]["tts_engine"], "openai")
+            self.assertEqual(state["settings"]["ai_provider"], "openai")
+            self.assertEqual(state["settings"]["gemini_tts_voice"], "Kore")
+            self.assertEqual(state["settings"]["gemini_tts_speed"], "fast")
+            self.assertEqual(state["settings"]["openai_tts_voice"], "nova")
+            self.assertEqual(state["settings"]["openai_tts_speed"], "fast")
+            self.assertTrue(state["settings"]["openai_configured"])
+            self.assertNotIn("openai_api_key", state["settings"])
+
+            fake_ha = FakeHa()
+            processor = events_module.EventProcessor(
+                config_module.CoreConfig(tts_targets=["media_player.entryway_speaker"]),
+                fake_ha,
+                control_state,
+            )
+            with patch.object(events_module.tts, "generate_openai_tts", return_value={
+                "filename": "test.wav",
+                "media_source": "media-source://media_source/local/viper_core_tts/test.wav",
+                "mime_type": "audio/wav",
+            }), patch.object(events_module.tts, "delete_tts_later") as delete_tts_later:
+                processor.handle("voice_test", {"message": "Voice test"})
+
+            self.assertIn(
+                (
+                    "media_player/play_media",
+                    {
+                        "entity_id": "media_player.entryway_speaker",
+                        "media_content_id": "media-source://media_source/local/viper_core_tts/test.wav",
+                        "media_content_type": "audio/wav",
+                    },
+                ),
+                fake_ha.calls,
+            )
+            self.assertFalse(any(call[0] == "tts.google_say" for call in fake_ha.calls))
+            self.assertFalse(any(call[0] == "notify.alexa_media" for call in fake_ha.calls))
+            self.assertFalse(any(call[0] == "notify.pushover" for call in fake_ha.calls))
+            delete_tts_later.assert_called_once_with("test.wav")
+
+            fake_ha.calls.clear()
+            with patch.object(events_module.tts, "generate_openai_tts", side_effect=RuntimeError("quota exceeded")), patch.object(events_module.tts, "delete_tts_later") as delete_tts_later:
+                failed = processor.handle("voice_test", {"message": "Voice test"})
+            self.assertFalse(failed["ok"])
+            self.assertIn("Openai TTS failed", failed["message"])
+            self.assertFalse(any(call[0] == "tts.google_say" for call in fake_ha.calls))
+            self.assertFalse(any(call[0] == "tts_get_url" for call in fake_ha.calls))
+            delete_tts_later.assert_not_called()
+        finally:
+            if state_path.exists():
+                state_path.unlink()
+
+    def test_viper_core_doorbell_live_mode_uses_live_video_first(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        config_module = importlib.import_module("viper_core.config")
+        control_module = importlib.import_module("viper_core.control")
+        events_module = importlib.import_module("viper_core.events")
+
+        class FakeHa:
+            def available(self):
+                return True
+
+            def call_service(self, *_args):
+                return []
+
+            def create_notification(self, *_args):
+                return []
+
+        state_path = root / ".pytest_viper_core_live_mode_state.json"
+        try:
+            if state_path.exists():
+                state_path.unlink()
+            control_state = control_module.ControlState(state_path)
+            control_state.set_settings({"doorbell_video_mode": "live"})
+            processor = events_module.EventProcessor(config_module.CoreConfig(), FakeHa(), control_state)
+            with patch.object(events_module.live, "gemini_true_live_doorbell_events", return_value=[{"event": "done"}]) as true_live, \
+                 patch.object(events_module.vision, "describe_live_doorbell", return_value="Live person at the door.") as live, \
+                 patch.object(events_module.vision, "describe_doorbell", return_value="Still should not run.") as still:
+                result = processor.handle("doorbell", {"door": "front", "action": "pressed"})
+
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["message"], "Front door live doorbell stream is starting.")
+            true_live.assert_called_once()
+            live.assert_not_called()
+            still.assert_not_called()
+        finally:
+            if state_path.exists():
+                state_path.unlink()
+
+    def test_viper_core_doorbell_web_tests_bypass_disarmed_state(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        config_module = importlib.import_module("viper_core.config")
+        control_module = importlib.import_module("viper_core.control")
+        events_module = importlib.import_module("viper_core.events")
+
+        class FakeHa:
+            def available(self):
+                return True
+
+            def call_service(self, *_args):
+                return []
+
+            def create_notification(self, *_args):
+                return []
+
+        state_path = root / ".pytest_viper_core_web_test_state.json"
+        try:
+            if state_path.exists():
+                state_path.unlink()
+            control_state = control_module.ControlState(state_path)
+            control_state.set_armed(False)
+            processor = events_module.EventProcessor(config_module.CoreConfig(), FakeHa(), control_state)
+            with patch.object(events_module.vision, "describe_doorbell", return_value="Test person at the door.") as describe:
+                ignored = processor.handle("doorbell", {"door": "front", "action": "pressed"})
+                tested = processor.handle("doorbell", {"door": "front", "action": "pressed", "test": True, "source": "manual_web"})
+
+            self.assertIn("disarmed", ignored["message"])
+            self.assertTrue(tested["ok"])
+            self.assertEqual(tested["message"], "Front door: Test person at the door.")
+            describe.assert_called_once()
+        finally:
+            if state_path.exists():
+                state_path.unlink()
+
+    def test_viper_core_openai_vision_helpers_extract_text(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        vision_module = importlib.import_module("viper_core.vision")
+
+        self.assertEqual(
+            vision_module._extract_openai_text({"output_text": "A person is at the door."}),
+            "A person is at the door.",
+        )
+        self.assertEqual(
+            vision_module._extract_openai_text({"output": [{"content": [{"text": "Package on the porch."}]}]}),
+            "Package on the porch.",
+        )
+
+    def test_viper_core_tts_defaults_are_fast(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        control_module = importlib.import_module("viper_core.control")
+        tts_module = importlib.import_module("viper_core.tts")
+
+        state_path = root / ".pytest_viper_core_fast_tts_state.json"
+        try:
+            if state_path.exists():
+                state_path.unlink()
+            control_state = control_module.ControlState(state_path)
+            settings = control_state.public_state()["settings"]
+            self.assertEqual(settings["gemini_tts_speed"], "fast")
+            self.assertEqual(settings["openai_tts_speed"], "fast")
+            self.assertEqual(tts_module._openai_speed("normal"), 1.75)
+            self.assertEqual(tts_module._openai_speed("fast"), 2.0)
+            self.assertEqual(tts_module._openai_speed("very_fast"), 2.5)
         finally:
             if state_path.exists():
                 state_path.unlink()
@@ -7833,6 +8626,582 @@ Wireless:        No
         finally:
             if state_path.exists():
                 state_path.unlink()
+
+    def test_viper_core_direct_pushover_doorbell_includes_live_link(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        config_module = importlib.import_module("viper_core.config")
+        events_module = importlib.import_module("viper_core.events")
+
+        class FakeHa:
+            def available(self):
+                return True
+
+            def call_service(self, *_args):
+                return []
+
+            def create_notification(self, *_args):
+                return []
+
+        processor = events_module.EventProcessor(
+            config_module.CoreConfig(
+                notification_service="persistent_notification.create",
+                tts_service="",
+                alexa_notify_service="",
+                pushover_user_key="user",
+                pushover_api_token="token",
+                external_base_url="http://viper-core.local:8099",
+            ),
+            FakeHa(),
+        )
+
+        with patch.object(events_module.vision, "describe_doorbell", return_value="Doorbell AI result."), \
+             patch.object(events_module, "_send_pushover") as send_pushover:
+            processor.handle("doorbell", {"door": "back", "action": "pressed"})
+
+        send_pushover.assert_called_once_with(
+            "token",
+            "user",
+            "Viper Back Doorbell",
+            "Back door: Doorbell AI result.",
+            url="http://viper-core.local:8099/?page=doorbells&live=back&mode=gemini_true_live&speak=browser",
+            url_title="Open Live Doorbell",
+        )
+
+    def test_viper_core_live_doorbell_pushover_uses_stable_session_link(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        config_module = importlib.import_module("viper_core.config")
+        events_module = importlib.import_module("viper_core.events")
+
+        class FakeHa:
+            def available(self):
+                return True
+
+            def call_service(self, *_args):
+                return []
+
+            def create_notification(self, *_args):
+                return []
+
+        cfg_obj = config_module.CoreConfig(
+            notification_service="persistent_notification.create",
+            tts_service="",
+            alexa_notify_service="",
+            pushover_user_key="user",
+            pushover_api_token="token",
+            external_base_url="http://viper-core.local:8099",
+        )
+        object.__setattr__(cfg_obj, "doorbell_video_mode", "live")
+        processor = events_module.EventProcessor(cfg_obj, FakeHa())
+
+        class FakeThread:
+            def __init__(self, *args, **kwargs):
+                self.args = args
+                self.kwargs = kwargs
+
+            def start(self):
+                return None
+
+        with patch.object(events_module.live, "create_live_session", return_value="front-123"), \
+             patch.object(events_module.threading, "Thread", FakeThread), \
+             patch.object(events_module, "_send_pushover") as send_pushover:
+            result = processor.handle("doorbell", {"door": "front", "action": "pressed"})
+
+        self.assertTrue(result["ok"])
+        send_pushover.assert_called_once_with(
+            "token",
+            "user",
+            "Viper Front Doorbell",
+            "Front door live doorbell stream is starting.",
+            url="http://viper-core.local:8099/doorbell/session/front-123",
+            url_title="Open Live Doorbell",
+        )
+
+    def test_viper_core_live_audio_replay_is_kept_for_an_hour(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        with patch.object(live_module.tts, "TTS_DIR", root), \
+             patch.object(live_module.tts, "_write_pcm_wav") as write_wav, \
+             patch.object(live_module.tts, "_copy_to_media"), \
+             patch.object(live_module.tts, "delete_tts_later") as delete_later, \
+             patch.object(live_module.time, "time", return_value=1234.5):
+            filename = live_module._write_live_wav(bytearray(b"audio"))
+
+        self.assertEqual(filename, "gemini_live_1234500.wav")
+        write_wav.assert_called_once()
+        delete_later.assert_called_once_with("gemini_live_1234500.wav", delay_seconds=3600)
+
+    def test_viper_core_live_speaker_streamer_sends_audio_chunks_before_replay(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        class FakeControl:
+            def speaker_targets(self, category):
+                return {"ha": ["media_player.entryway_speaker"], "sonos": [], "alexa": []}
+
+        class FakeHa:
+            def __init__(self):
+                self.calls = []
+
+            def call_service(self, service, payload):
+                self.calls.append((service, payload))
+
+        fake_ha = FakeHa()
+        item_queue = queue.Queue()
+        with patch.object(live_module, "_write_live_wav", return_value="chunk.wav") as write_wav, \
+             patch.object(live_module, "_play_live_audio_on_speakers", return_value=1) as play:
+            streamer = live_module._LiveSpeakerStreamer(fake_ha, FakeControl(), type("Config", (), {})(), False, item_queue)
+            streamer.add(b"x" * streamer.chunk_bytes)
+            streamer.close()
+
+        write_wav.assert_called_once_with(b"x" * streamer.chunk_bytes, prefix="gemini_live_chunk", delete_delay=300)
+        play.assert_called_once_with(fake_ha, streamer.control_state, streamer.effective_config, "chunk.wav", "", False)
+        self.assertEqual(streamer.played, 1)
+        event = item_queue.get_nowait()
+        self.assertEqual(event["event"], "speaker_audio")
+        self.assertEqual(event["chunk"], 1)
+        self.assertEqual(event["played_targets"], 1)
+
+    def test_viper_core_live_speaker_streamer_uses_radio_relay_when_available(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        class FakeRelay:
+            def __init__(self, session_id):
+                self.session_id = session_id
+                self.audio = []
+                self.closed = False
+
+            def add(self, data):
+                self.audio.append(data)
+
+            def close(self):
+                self.closed = True
+
+        class FakeControl:
+            def speaker_targets(self, category):
+                return {"ha": ["media_player.entryway_speaker"], "sonos": ["192.168.4.34"], "alexa": []}
+
+        fake_config = type("Config", (), {"speaker_base_url": "http://192.168.4.36:8099"})()
+        item_queue = queue.Queue()
+        with patch.object(live_module.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+             patch.object(live_module, "_LiveAudioRelay", FakeRelay), \
+             patch.object(live_module, "_play_live_radio_on_speakers", return_value=2) as play_radio, \
+             patch.object(live_module, "_write_live_wav") as write_wav:
+            streamer = live_module._LiveSpeakerStreamer(object(), FakeControl(), fake_config, False, item_queue, "front-123")
+            streamer.add(b"pcm")
+            streamer.close()
+            with live_module._LIVE_AUDIO_RELAYS_LOCK:
+                live_module._LIVE_AUDIO_RELAYS.pop("front-123", None)
+
+        play_radio.assert_called_once()
+        write_wav.assert_not_called()
+        self.assertEqual(streamer.played, 2)
+        self.assertEqual(streamer.relay.audio, [b"pcm"])
+        self.assertTrue(streamer.relay.closed)
+        event = item_queue.get_nowait()
+        self.assertEqual(event["event"], "speaker_audio")
+        self.assertIn("Started live audio relay", event["message"])
+
+    def test_viper_core_live_relay_preroll_is_long_enough_for_sonos(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        class FakeProcess:
+            def __init__(self):
+                self.stdin = mock.Mock()
+                self.stdout = None
+                self.stderr = None
+
+        fake_process = FakeProcess()
+        with patch.object(live_module.subprocess, "Popen", return_value=fake_process), \
+             patch.object(live_module.threading.Thread, "start", lambda self: None):
+            relay = live_module._LiveAudioRelay("front-test")
+
+        expected_bytes = int(live_module.LIVE_RADIO_PREROLL_SECONDS * 24000) * 2
+        fake_process.stdin.write.assert_called_once_with(b"\x00" * expected_bytes)
+        fake_process.stdin.flush.assert_called_once()
+        self.assertGreaterEqual(live_module.LIVE_RADIO_PREROLL_SECONDS, 3.0)
+
+    def test_viper_core_live_relay_does_not_replay_spoken_audio_on_reconnect(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        class FakeProcess:
+            def __init__(self):
+                self.stdin = mock.Mock()
+                self.stdout = None
+                self.stderr = None
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                return None
+
+        fake_process = FakeProcess()
+        with patch.object(live_module.subprocess, "Popen", return_value=fake_process), \
+             patch.object(live_module.threading.Thread, "start", lambda self: None):
+            relay = live_module._LiveAudioRelay("front-test")
+
+        relay.history.clear()
+        relay.history_size = 0
+        relay._broadcast(b"startup-mp3-header")
+        relay.add(b"\x01\x02")
+        relay._broadcast(b"spoken-audio")
+
+        stream = relay.stream()
+        self.assertEqual(next(stream), b"startup-mp3-header")
+        self.assertEqual(relay.history_size, len(b"startup-mp3-header"))
+        self.assertNotIn(b"spoken-audio", list(relay.history))
+        relay.close()
+
+    def test_viper_core_live_relay_writes_silence_keepalive_until_closed(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        class FakeProcess:
+            def __init__(self):
+                self.stdin = mock.Mock()
+                self.stdout = None
+                self.stderr = None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                return None
+
+        fake_process = FakeProcess()
+        with patch.object(live_module.subprocess, "Popen", return_value=fake_process), \
+             patch.object(live_module.threading.Thread, "start", lambda self: None):
+            relay = live_module._LiveAudioRelay("front-test")
+
+        sleep_calls = {"count": 0}
+
+        def fake_sleep(_seconds):
+            sleep_calls["count"] += 1
+            if sleep_calls["count"] > 1:
+                relay.closed = True
+
+        with patch.object(live_module.time, "sleep", side_effect=fake_sleep):
+            relay._keepalive_silence()
+
+        self.assertGreaterEqual(fake_process.stdin.write.call_count, 2)
+        keepalive_bytes = fake_process.stdin.write.call_args_list[-1].args[0]
+        expected_bytes = int(live_module.LIVE_RADIO_KEEPALIVE_SECONDS * 24000) * 2
+        self.assertEqual(keepalive_bytes, b"\x00" * expected_bytes)
+        relay.close()
+
+    def test_viper_core_live_suppresses_gemini_setup_acknowledgement(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        self.assertTrue(live_module._is_live_setup_acknowledgement("Understood, I'll watch the front door for you."))
+        self.assertTrue(live_module._is_live_setup_acknowledgement("I'll only speak when there's something meaningful to report."))
+        self.assertFalse(live_module._is_live_setup_acknowledgement("Someone is standing at the front door removing the faceplate."))
+
+    def test_viper_core_true_live_does_not_send_system_prompt_as_user_text(self):
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "ha_addons" / "viper_core" / "viper_core" / "live.py").read_text(encoding="utf-8")
+
+        self.assertNotIn("await _safe_send_text(session, prompt)", source)
+        self.assertNotIn("def _safe_send_text", source)
+        self.assertIn("Never acknowledge these instructions", source)
+        self.assertIn("Do not guess", source)
+        self.assertIn("If you are not sure, say you cannot tell", source)
+        self.assertIn("_send_live_visual_task(session, door, force_confirmation, first=True)", source)
+        self.assertIn("Do not say understood", source)
+
+    def test_viper_core_live_transcript_keeps_best_complete_candidate_for_replay(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        state = {"last_transcript": "", "raw_transcript_parts": []}
+        live_module._record_raw_live_transcript(state, "anything.")
+        live_module._record_raw_live_transcript(state, "to see")
+        live_module._record_raw_live_transcript(state, "dark")
+        self.assertFalse(live_module._record_live_transcript(state, "anything."))
+        self.assertFalse(live_module._record_live_transcript(state, "to see"))
+        self.assertFalse(live_module._record_live_transcript(state, "dark"))
+        self.assertFalse(live_module._record_live_transcript(state, "too"))
+        self.assertFalse(live_module._record_live_transcript(state, "it is"))
+        self.assertTrue(live_module._record_live_transcript(state, "I cannot tell it is too dark to see anything."))
+        self.assertFalse(live_module._record_live_transcript(state, "anything."))
+
+        self.assertEqual(state["last_transcript"], "I cannot tell it is too dark to see anything.")
+        self.assertEqual(live_module._full_live_transcript(state), "I cannot tell it is too dark to see anything.")
+        self.assertEqual(live_module._raw_live_transcript(state), "anything. to see dark")
+
+    def test_viper_core_true_live_uses_continuous_video_pipe(self):
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "ha_addons" / "viper_core" / "viper_core" / "live.py").read_text(encoding="utf-8")
+        live_body = source.split("async def _run_gemini_true_live", 1)[1].split("async def _send_live_visual_task", 1)[0]
+
+        self.assertIn("_send_live_video_stream", live_body)
+        self.assertNotIn("_capture_single_frame", live_body)
+        self.assertNotIn("-frames:v", live_body)
+        self.assertIn('"image2pipe"', source)
+        self.assertIn('"mjpeg"', source)
+        self.assertIn("LIVE_VIDEO_WARMUP_SECONDS", source)
+        self.assertIn("LIVE_VIDEO_WARMUP_FRAMES", source)
+        self.assertIn("warmup discard", source)
+        self.assertIn("LIVE_INITIAL_STABLE_FRAMES", source)
+        self.assertIn("stable gate", source)
+        self.assertIn("Skipped %s initial stable-gate frame", source)
+        self.assertIn("stability_frames", source)
+        self.assertIn("allow_output", source)
+        self.assertIn("Suppressed Gemini Live pre-gate", source)
+        self.assertIn("LIVE_VISUAL_TASK_INTERVAL_SECONDS", source)
+        self.assertIn("If the scene changed", source)
+        self.assertIn("Focus first on the door, deck, steps, walkway", source)
+        self.assertIn("clearly visible in multiple recent frames", source)
+        self.assertIn("raw_transcript", source)
+        self.assertIn("final_transcript", source)
+        self.assertIn("No meaningful change visible", source)
+        self.assertIn("sent_frames", source)
+        self.assertIn("discarded_frames", source)
+        self.assertIn("visual_prompts", source)
+        self.assertIn("_write_live_session_debug_artifacts", source)
+
+    def test_viper_core_doorbell_debug_endpoint_saves_temporary_artifacts(self):
+        root = Path(__file__).resolve().parents[1]
+        source = (
+            (root / "ha_addons" / "viper_core" / "viper_core" / "live.py").read_text(encoding="utf-8")
+            + "\n"
+            + (root / "ha_addons" / "viper_core" / "viper_core" / "control.py").read_text(encoding="utf-8")
+            + "\n"
+            + (root / "ha_addons" / "viper_core" / "viper_core" / "health_server.py").read_text(encoding="utf-8")
+        )
+
+        self.assertIn("/api/doorbell/debug/", source)
+        self.assertIn("capture_diagnostic_frames", source)
+        self.assertIn("/doorbell-debug/", source)
+        self.assertIn("stream.mp4", source)
+        self.assertIn("contact_sheet.jpg", source)
+
+    def test_viper_core_doorbell_session_page_shows_video_ai_counts(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+        health_module = importlib.import_module("viper_core.health_server")
+
+        session = live_module.create_live_session("back")
+        live_module._update_live_session(
+            session,
+            status="replay",
+            video_frames_sent=23,
+            video_frames_discarded=2,
+            visual_prompts_sent=5,
+            raw_transcript="I cannot tell. It looks dark.",
+            scene_change="contradiction",
+            scene_summary="The view looks dark.",
+            scene_confidence="low",
+            scene_risky_claim="blocked",
+            verification_status="unclear",
+            verification_summary="UNCLEAR: the view is partially blocked.",
+            debug_contact_sheet_url="http://example.test/doorbell-debug/live_back-1/contact_sheet.jpg",
+            debug_frame_count=8,
+        )
+
+        html = health_module._doorbell_session_page(session)
+
+        self.assertIn("Video frames sent to AI", html)
+        self.assertIn("Video frames sent to AI:</strong> 23", html)
+        self.assertIn("Warmup frames discarded", html)
+        self.assertIn("Warmup frames discarded:</strong> 2", html)
+        self.assertIn("Visual check prompts sent", html)
+        self.assertIn("Visual check prompts sent:</strong> 5", html)
+        self.assertIn("Raw AI words", html)
+        self.assertIn("I cannot tell. It looks dark.", html)
+        self.assertIn("Scene change", html)
+        self.assertIn("contradiction", html)
+        self.assertIn("Scene memory", html)
+        self.assertIn("Confidence", html)
+        self.assertIn("Risky claim", html)
+        self.assertIn("Verification", html)
+        self.assertIn("UNCLEAR: the view is partially blocked.", html)
+        self.assertIn("Saved live frames", html)
+        self.assertIn("Open exact frames sent to AI", html)
+
+    def test_viper_core_live_ui_shows_raw_and_final_ai_words(self):
+        root = Path(__file__).resolve().parents[1]
+        source = (
+            (root / "ha_addons" / "viper_core" / "viper_core" / "web_ui.py").read_text(encoding="utf-8")
+            + "\n"
+            + (root / "ha_addons" / "viper_core" / "viper_core" / "control.py").read_text(encoding="utf-8")
+            + "\n"
+            + (root / "ha_addons" / "viper_core" / "viper_core" / "live.py").read_text(encoding="utf-8")
+        )
+
+        self.assertIn("'raw_transcript'", source)
+        self.assertIn("'final_transcript'", source)
+        self.assertIn("AI sees:", source)
+        self.assertIn("Final AI transcript:", source)
+        self.assertIn("Live Console", source)
+        self.assertIn("api/live/session/", source)
+        self.assertIn("data-live-repeat", source)
+        self.assertIn("data-live-describe-now", source)
+        self.assertIn("describeLiveNow", source)
+        self.assertIn("/describe", source)
+        self.assertIn("describe_live_session_now", source)
+        self.assertIn("stopLiveDoorbellBackend", source)
+        self.assertIn("stop_live_session", source)
+        self.assertIn("_LIVE_SESSION_COMMANDS", source)
+        self.assertIn("Describe-now prompt sent", source)
+        self.assertIn("/stop", source)
+        self.assertIn("scene_change", source)
+        self.assertIn("Scene memory", source)
+        self.assertIn("Scene ", source)
+        self.assertIn("Manual tests always ask the AI", source)
+        self.assertIn("scene_confidence", source)
+        self.assertIn("verification_status", source)
+        self.assertIn("Open exact frames Gemini saw", source)
+        self.assertIn('"event": "session"', source)
+
+    def test_viper_core_live_scene_memory_classifies_updates(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        state = {"scene_summary": "", "scene_history": []}
+        first = live_module._record_scene_observation(state, "The deck is empty and the walkway is clear.")
+        same = live_module._record_scene_observation(state, "The deck is still empty and the walkway remains clear.")
+        contradiction = live_module._record_scene_observation(state, "A person is standing at the door with a package.")
+
+        self.assertEqual(first["change"], "new")
+        self.assertEqual(same["change"], "same")
+        self.assertEqual(contradiction["change"], "contradiction")
+        self.assertEqual(state["scene_summary"], "A person is standing at the door with a package.")
+
+    def test_viper_core_live_scene_confidence_and_risky_claims(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        self.assertEqual(live_module._scene_confidence("A person is clearly visible at the door."), "high")
+        self.assertEqual(live_module._scene_risky_claim("A person is clearly visible at the door."), "person")
+        self.assertEqual(live_module._scene_confidence("Possibly a package near the steps."), "low")
+        self.assertEqual(live_module._scene_risky_claim("The view is obscured by condensation."), "blocked")
+
+    def test_viper_core_live_video_pipe_parses_mjpeg_frames(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        class FakeStdout:
+            def __init__(self, chunks):
+                self.chunks = list(chunks)
+
+            def read(self, _size):
+                return self.chunks.pop(0) if self.chunks else b""
+
+        reader = live_module._MjpegFrameReader(FakeStdout([
+            b"noise\xff\xd8first",
+            b"\xff\xd9gap\xff\xd8second",
+            b"\xff\xd9tail",
+        ]))
+
+        self.assertEqual(reader.read_frame(), b"\xff\xd8first\xff\xd9")
+        self.assertEqual(reader.read_frame(), b"\xff\xd8second\xff\xd9")
+
+    def test_viper_core_live_radio_does_not_wait_for_ha_speaker_start(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        class FakeControl:
+            def speaker_targets(self, category):
+                return {"ha": ["media_player.slow"], "sonos": ["192.168.4.34"], "alexa": []}
+
+        class SlowHa:
+            def call_service(self, service, payload):
+                time.sleep(0.25)
+
+        started = time.monotonic()
+        with patch("viper_core.events._play_sonos_url") as play_sonos:
+            result = live_module._play_live_radio_on_speakers(SlowHa(), FakeControl(), object(), "http://viper/live.mp3", False)
+        elapsed = time.monotonic() - started
+
+        play_sonos.assert_called_once()
+        self.assertLess(elapsed, 0.2)
+        self.assertEqual(result["played"], 2)
+        time.sleep(0.3)
+
+    def test_viper_core_sonos_live_radio_uses_rincon_radio_uri(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        events_module = importlib.import_module("viper_core.events")
+
+        calls = []
+        with patch.object(events_module, "_sonos_soap", side_effect=lambda endpoint, action, body, timeout=8: calls.append((action, body, timeout))):
+            events_module._play_sonos_url("192.168.4.34", "http://viper/live.mp3", radio_title="Viper Doorbell Live")
+
+        set_body = calls[0][1]
+        self.assertIn("x-rincon-mp3radio://http://viper/live.mp3", set_body)
+        self.assertIn("Viper Doorbell Live", set_body)
+        self.assertEqual(calls[0][0], "SetAVTransportURI")
+        self.assertEqual(calls[1][0], "Play")
+
+    def test_viper_core_true_live_creates_session_for_manual_radio_relay(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        with patch.object(live_module, "create_live_session", return_value="front-automatic") as create_session:
+            created = live_module._session_id_or_create("front", "")
+            existing = live_module._session_id_or_create("front", "front-existing")
+
+        create_session.assert_called_once_with("front")
+        self.assertEqual(created, "front-automatic")
+        self.assertEqual(existing, "front-existing")
 
     def test_viper_core_health_server_maps_legacy_windows_routes(self):
         root = Path(__file__).resolve().parents[1]

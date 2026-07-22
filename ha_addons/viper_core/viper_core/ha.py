@@ -59,6 +59,12 @@ class HomeAssistantClient:
     def get_state(self, entity_id):
         return self._request("GET", f"/states/{entity_id}")
 
+    def get_states(self):
+        return self._request("GET", "/states")
+
+    def get_config(self):
+        return self._request("GET", "/config")
+
     def get_binary(self, path):
         if not self.available():
             raise RuntimeError("Home Assistant URL or token is not configured.")
@@ -99,9 +105,10 @@ class HomeAssistantClient:
             "message": "Required Home Assistant entities are ready." if ok else "One or more required Home Assistant entities need attention.",
         }
 
-    def call_service(self, domain_service, data=None):
+    def call_service(self, domain_service, data=None, return_response=False):
         domain_service = str(domain_service or "").strip().replace(".", "/")
-        return self._request("POST", f"/services/{domain_service}", data or {})
+        suffix = "?return_response" if return_response else ""
+        return self._request("POST", f"/services/{domain_service}{suffix}", data or {})
 
     def create_notification(self, title, message):
         return self.call_service(

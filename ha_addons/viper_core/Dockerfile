@@ -1,7 +1,8 @@
 ARG BUILD_FROM
 FROM ${BUILD_FROM}
 
-RUN apk add --no-cache ffmpeg python3
+RUN apk add --no-cache ffmpeg py3-pip python3
+RUN python3 -m pip install --break-system-packages --no-cache-dir google-genai
 
 WORKDIR /app
 COPY viper_core /app/viper_core

@@ -61,20 +61,32 @@ AI_DESCRIPTION_STYLE_PROMPTS = {
 
 
 def describe_doorbell(config, ha_client, door):
-    api_key = str(getattr(config, "gemini_api_key", "") or "").strip()
+    provider = _ai_provider(config)
+    api_key = _api_key(config, provider)
     if not api_key:
         return ""
-    entity_id = _camera_entity(config, door)
-    if not entity_id:
+    stream_url = _stream_url(config, door)
+    if not stream_url or not shutil.which("ffmpeg"):
+        LOGGER.warning("Doorbell AI requires an RTSP stream and ffmpeg.")
         return ""
     try:
-        image_bytes, content_type = ha_client.get_binary(f"/camera_proxy/{entity_id}")
-        if not image_bytes:
+        live_stream = _prepare_live_stream(config, ha_client, door)
+        try:
+            frames = _capture_stream_frames(stream_url, 2)
+        finally:
+            _cleanup_live_stream(ha_client, live_stream)
+        if not frames:
             return ""
-        prompt = _photo_prompt(config, door)
-        return describe_image_with_gemini(
-            image_bytes,
-            content_type or "image/jpeg",
+        prompt = _with_door_context(_photo_prompt(config, door), door)
+        if provider == "openai":
+            return describe_images_with_openai(
+                frames[:2],
+                prompt,
+                api_key,
+                getattr(config, "openai_vision_model", "gpt-5.6-terra"),
+            )
+        return describe_images_with_gemini(
+            frames[:2],
             prompt,
             api_key,
             getattr(config, "gemini_vision_model", "gemini-3.5-flash"),
@@ -85,49 +97,38 @@ def describe_doorbell(config, ha_client, door):
 
 
 def describe_live_doorbell(config, ha_client, door, seconds=None, mode="manual"):
-    api_key = str(getattr(config, "gemini_api_key", "") or "").strip()
+    provider = _ai_provider(config)
+    api_key = _api_key(config, provider)
     if not api_key:
         return ""
     seconds = _bounded_int(seconds, getattr(config, "doorbell_live_video_seconds", 4), 2, 10)
-    prompt = _video_prompt(config, mode)
+    prompt = _with_door_context(_video_prompt(config, mode), door)
     stream_url = _stream_url(config, door)
     if stream_url and shutil.which("ffmpeg"):
         live_stream = _prepare_live_stream(config, ha_client, door)
         try:
-            return describe_stream_video_with_gemini(
-                stream_url,
-                seconds,
-                prompt,
-                api_key,
-                getattr(config, "gemini_vision_model", "gemini-3.5-flash"),
-            )
+            if provider == "gemini":
+                return describe_stream_video_with_gemini(
+                    stream_url,
+                    seconds,
+                    prompt,
+                    api_key,
+                    getattr(config, "gemini_vision_model", "gemini-3.5-flash"),
+                )
+            frames = _capture_stream_frames(stream_url, seconds)
+            if frames:
+                return describe_images_with_openai(
+                    frames,
+                    prompt,
+                    api_key,
+                    getattr(config, "openai_vision_model", "gpt-5.6-terra"),
+                )
         except Exception as exc:
-            LOGGER.warning("Doorbell mp4 video analysis failed; falling back to frames: %s", exc)
+            LOGGER.warning("Doorbell RTSP analysis failed: %s", exc)
         finally:
             _cleanup_live_stream(ha_client, live_stream)
-    entity_id = _camera_entity(config, door)
-    if not entity_id:
-        return ""
-    frame_count = _bounded_int(getattr(config, "doorbell_live_video_frames", 4), 4, 2, 6)
-    frames = []
-    spacing = seconds / max(1, frame_count - 1)
-    for index in range(frame_count):
-        try:
-            image_bytes, content_type = ha_client.get_binary(f"/camera_proxy/{entity_id}")
-            if image_bytes:
-                frames.append((image_bytes, content_type or "image/jpeg"))
-        except Exception as exc:
-            LOGGER.warning("Doorbell live frame capture failed: %s", exc)
-        if index < frame_count - 1:
-            time.sleep(spacing)
-    if not frames:
-        return ""
-    return describe_images_with_gemini(
-        frames,
-        prompt,
-        api_key,
-        getattr(config, "gemini_vision_model", "gemini-3.5-flash"),
-    )
+    LOGGER.warning("Doorbell live analysis requires an RTSP stream and ffmpeg.")
+    return ""
 
 
 def describe_stream_video_with_gemini(stream_url, seconds, prompt, api_key, model):
@@ -169,6 +170,38 @@ def _capture_stream_video(stream_url, output_path, seconds):
     if result.returncode != 0:
         raise RuntimeError((result.stderr or result.stdout or "FFmpeg failed").strip()[:500])
     LOGGER.info("Doorbell FFmpeg mp4 capture took %.2fs.", time.monotonic() - started)
+
+
+def _capture_stream_frames(stream_url, seconds):
+    with TemporaryDirectory(prefix="viper_core_frames_") as temp_dir:
+        directory = Path(temp_dir)
+        output_pattern = directory / "frame_%02d.jpg"
+        command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+        if str(stream_url).lower().startswith("rtsp://"):
+            command += ["-rtsp_transport", "tcp"]
+        command += [
+            "-i",
+            str(stream_url),
+            "-t",
+            str(max(2, min(10, int(seconds or 4)))),
+            "-an",
+            "-vf",
+            "fps=1,scale=640:-2",
+            "-q:v",
+            "4",
+            str(output_pattern),
+        ]
+        started = time.monotonic()
+        result = subprocess.run(command, capture_output=True, text=True, timeout=max(20, int(seconds or 4) + 12))
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr or result.stdout or "FFmpeg failed").strip()[:500])
+        frames = []
+        for path in sorted(directory.glob("frame_*.jpg")):
+            image_bytes = path.read_bytes()
+            if image_bytes:
+                frames.append((image_bytes, "image/jpeg"))
+        LOGGER.info("Doorbell FFmpeg frame capture took %.2fs and produced %s frame(s).", time.monotonic() - started, len(frames))
+        return frames
 
 
 def describe_image_with_gemini(image_bytes, mime_type, prompt, api_key, model):
@@ -279,11 +312,35 @@ def describe_video_with_gemini(video_bytes, mime_type, prompt, api_key, model):
     return text or "Video did not add useful detail."
 
 
-def _camera_entity(config, door):
-    door = str(door or "front").lower()
-    if door.startswith("back"):
-        return str(getattr(config, "back_door_camera_entity", "") or "").strip()
-    return str(getattr(config, "front_door_camera_entity", "") or "").strip()
+def describe_image_with_openai(image_bytes, mime_type, prompt, api_key, model):
+    return describe_images_with_openai([(image_bytes, mime_type)], prompt, api_key, model)
+
+
+def describe_images_with_openai(frames, prompt, api_key, model):
+    started = time.monotonic()
+    content = [{"type": "input_text", "text": prompt}]
+    for image_bytes, mime_type in frames:
+        encoded = base64.b64encode(image_bytes).decode("ascii")
+        content.append({"type": "input_image", "image_url": f"data:{_safe_mime(mime_type)};base64,{encoded}"})
+    payload = {
+        "model": str(model or "gpt-5.6-terra"),
+        "input": [{"role": "user", "content": content}],
+    }
+    request = urllib.request.Request(
+        "https://api.openai.com/v1/responses",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            data = json.loads(response.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"OpenAI returned HTTP {exc.code}: {detail[:200]}") from exc
+    text = _extract_openai_text(data)
+    LOGGER.info("Doorbell OpenAI description took %.2fs.", time.monotonic() - started)
+    return text or "Activity detected."
 
 
 def _stream_url(config, door):
@@ -343,6 +400,29 @@ def _extract_text(data):
     return ""
 
 
+def _extract_openai_text(data):
+    text = str((data or {}).get("output_text") or "").strip()
+    if text:
+        return text
+    for item in (data or {}).get("output") or []:
+        for content in item.get("content") or []:
+            text = str(content.get("text") or "").strip()
+            if text:
+                return text
+    return ""
+
+
+def _ai_provider(config):
+    provider = str(getattr(config, "ai_provider", "gemini") or "gemini").strip().lower()
+    return provider if provider in {"gemini", "openai"} else "gemini"
+
+
+def _api_key(config, provider):
+    if provider == "openai":
+        return str(getattr(config, "openai_api_key", "") or "").strip()
+    return str(getattr(config, "gemini_api_key", "") or "").strip()
+
+
 def _safe_mime(mime_type):
     mime_type = str(mime_type or "").split(";", 1)[0].strip().lower()
     if mime_type in {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"}:
@@ -381,6 +461,15 @@ def _prompt_for_job(config, job, legacy=""):
             return custom_text
     prompt_type = "video" if str(job).endswith("_video") else "photo"
     return AI_DESCRIPTION_STYLE_PROMPTS.get(style, AI_DESCRIPTION_STYLE_PROMPTS["balanced"])[prompt_type]
+
+
+def _with_door_context(prompt, door):
+    door_label = "back door" if str(door or "").strip().lower().startswith("back") else "front door"
+    other_label = "front door" if door_label == "back door" else "back door"
+    return (
+        f"This camera is the {door_label}. Refer to this location as the {door_label}; "
+        f"do not call it the {other_label}. {str(prompt or '').strip()}"
+    ).strip()
 
 
 def _bounded_int(value, fallback, minimum, maximum):
