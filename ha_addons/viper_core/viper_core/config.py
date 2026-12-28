@@ -7,7 +7,22 @@ from pathlib import Path
 
 LOGGER = logging.getLogger(__name__)
 OPTIONS_PATH = Path("/data/options.json")
-DEFAULT_EXTERNAL_BASE_URL = "http://homeassistant.local:8099"
+DEFAULT_EXTERNAL_BASE_URL = ""
+DEFAULT_OPENAI_VISION_MODEL = "gpt-6.2-astra"
+LEGACY_OPENAI_VISION_MODELS = {
+    "gpt-5.5",
+    "gpt-5.6",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+}
+
+
+def normalize_openai_vision_model(model):
+    model = str(model or "").strip()
+    if not model or model in LEGACY_OPENAI_VISION_MODELS:
+        return DEFAULT_OPENAI_VISION_MODEL
+    return model
 
 
 @dataclass(frozen=True)
@@ -31,11 +46,14 @@ class CoreConfig:
     external_base_url: str = ""
     gemini_api_key: str = ""
     openai_api_key: str = ""
-    gemini_vision_model: str = "gemini-3.5-flash"
-    openai_vision_model: str = "gpt-5.6-terra"
+    gemini_vision_model: str = "gemini-4-hydrogen"
+    openai_vision_model: str = DEFAULT_OPENAI_VISION_MODEL
+    smartthings_config_entry_id: str = ""
+    fridge_stale_auto_repair: bool = False
     fallback_ha_url: str = ""
     fallback_ha_token: str = ""
     supervisor_token: str = ""
+    matterbridge_addon_slug: str = "246dd49f_matterbridge"
 
     @property
     def ha_url(self):
@@ -69,6 +87,8 @@ class CoreConfig:
             "openai_configured": bool(self.openai_api_key),
             "gemini_vision_model": self.gemini_vision_model,
             "openai_vision_model": self.openai_vision_model,
+            "smartthings_config_entry_id_configured": bool(self.smartthings_config_entry_id),
+            "fridge_stale_auto_repair": self.fridge_stale_auto_repair,
             "ha_mode": "supervisor" if self.supervisor_token else "fallback",
             "ha_url_configured": bool(self.ha_url),
             "ha_token_configured": bool(self.ha_token),
@@ -92,7 +112,7 @@ def load_config(options_path=OPTIONS_PATH):
         tts_targets=[str(item).strip() for item in (data.get("tts_targets") or []) if str(item).strip()],
         direct_sonos_targets=[
             str(item).strip()
-            for item in data.get("direct_sonos_targets", ["192.168.4.34"])
+            for item in data.get("direct_sonos_targets", [])
             if str(item).strip()
         ],
         alexa_notify_service=str(data.get("alexa_notify_service") or "notify.alexa_media").strip(),
@@ -111,11 +131,14 @@ def load_config(options_path=OPTIONS_PATH):
         ).rstrip("/"),
         gemini_api_key=str(data.get("gemini_api_key") or os.environ.get("GEMINI_KEY") or ""),
         openai_api_key=str(data.get("openai_api_key") or os.environ.get("OPENAI_API_KEY") or ""),
-        gemini_vision_model=str(data.get("gemini_vision_model") or "gemini-3.5-flash").strip(),
-        openai_vision_model=str(data.get("openai_vision_model") or "gpt-5.6-terra").strip(),
+        gemini_vision_model=str(data.get("gemini_vision_model") or "gemini-4-hydrogen").strip(),
+        openai_vision_model=normalize_openai_vision_model(data.get("openai_vision_model")),
+        smartthings_config_entry_id=str(data.get("smartthings_config_entry_id") or "").strip(),
+        fridge_stale_auto_repair=bool(data.get("fridge_stale_auto_repair", False)),
         fallback_ha_url=str(data.get("fallback_ha_url") or "").rstrip("/"),
         fallback_ha_token=str(data.get("fallback_ha_token") or ""),
         supervisor_token=os.environ.get("SUPERVISOR_TOKEN", ""),
+        matterbridge_addon_slug=str(data.get("matterbridge_addon_slug") or "246dd49f_matterbridge"),
     )
 
 

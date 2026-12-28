@@ -1,14 +1,23 @@
 import json
 import logging
+import math
+import os
 import re
 import shutil
+import stat
 import time
+import tempfile
+import threading
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import unquote
 
-from . import live
+from . import live, tts
+from .config import DEFAULT_OPENAI_VISION_MODEL, normalize_openai_vision_model
+from .features import FEATURES, DOORBELL_FEATURES
+from .instantpot_bridge import InstantPotBridgeClient
+from .fridge_entities import FRIDGE_DOOR, FREEZER_DOOR, ICE_MAKER, FILTER_USAGE, FILTER_STATUS
 
 
 LOGGER = logging.getLogger(__name__)
@@ -16,6 +25,18 @@ CONTROL_STATE_PATH = Path("/data/control_state.json")
 CHIMES_DIR = Path("/data/chimes")
 MEDIA_CHIMES_DIR = Path("/media/viper_core_chimes")
 ALLOWED_CHIME_SUFFIXES = {".mp3", ".wav", ".ogg", ".m4a"}
+MOTION_MODES = frozenset({"off", "pushover_context", "still_photo_announce", "gpt_live"})
+
+
+def _resolved_motion_mode(settings, door):
+    raw = str((settings or {}).get(f"{door}_door_motion_mode") or "").strip().lower()
+    if raw in MOTION_MODES:
+        return raw
+    if (settings or {}).get(f"{door}_door_gpt_live_motion_enabled"):
+        return "gpt_live"
+    if (settings or {}).get(f"{door}_door_motion_descriptions_enabled"):
+        return "pushover_context"
+    return "off"
 HEAT_PUMP_UNITS = [
     ("climate.office_heat_pump_alexa", "Office"),
     ("climate.living_room_heat_pump_alexa", "Living Room"),
@@ -24,6 +45,13 @@ HEAT_PUMP_UNITS = [
     ("climate.master_bedroom_heat_pump_alexa", "Master Bedroom"),
 ]
 HEAT_PUMP_CLIMATES = [entity_id for entity_id, _name in HEAT_PUMP_UNITS]
+HEAT_PUMP_IR_SOURCES = {
+    "climate.office_heat_pump_alexa": "climate.office_heat_pump_office_heat_pump",
+    "climate.living_room_heat_pump_alexa": "climate.living_room_heat_pump",
+    "climate.kitchen_heat_pump_alexa": "climate.kitchen_heat_pump",
+    "climate.jamie_s_room_heat_pump_alexa": "climate.jamie_s_room_heat_pump",
+    "climate.master_bedroom_heat_pump_alexa": "climate.master_bedroom_heat_pump",
+}
 HEAT_PUMP_AIRFLOW = [
     ("fan.office_airflow", "Airflow Office"),
     ("fan.living_room_airflow", "Airflow Living Room"),
@@ -75,6 +103,71 @@ GEMINI_TTS_VOICES = [
     "Sulafat",
 ]
 OPENAI_TTS_VOICES = ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse", "marin", "cedar"]
+CINDERELLA_MESSAGE_BUCKETS = (
+    "departure",
+    "washing",
+    "emptying",
+    "drying",
+    "returning",
+    "victory",
+    "paused",
+    "status_update",
+    "vacuum_error_templates",
+    "dock_error_templates",
+)
+DEFAULT_CINDERELLA_MESSAGES = {
+    "departure": [
+        "The floor goblin has been released.",
+        "Dust, your time has come.",
+        "Cinderella has chosen violence against dirt.",
+    ],
+    "washing": [
+        "Mop spa day has begun.",
+        "She is rinsing off the evidence.",
+        "The mop is being reborn.",
+    ],
+    "emptying": [
+        "Dumping today's bad decisions.",
+        "The dirt vault is full.",
+        "She is disposing of the evidence.",
+    ],
+    "drying": [
+        "Drying cycle engaged.",
+        "The mop is becoming socially acceptable again.",
+        "Moisture is being aggressively removed.",
+    ],
+    "returning": [
+        "Returning home like she pays rent.",
+        "Cinderella is done being brave.",
+        "Retreating with dignity... barely.",
+    ],
+    "victory": [
+        "The floor has been defeated.",
+        "Cinderella demands recognition.",
+        "Victory has been achieved.",
+    ],
+    "paused": [
+        "Paused for existential reasons.",
+        "Cinderella is buffering.",
+        "The robot has stopped and is judging silently.",
+    ],
+    "status_update": [
+        "Cinderella has entered a weird little robot state.",
+        "The vacuum has changed modes and would like attention.",
+        "Cinderella reports a status change from the floor front.",
+    ],
+    "vacuum_error_templates": [
+        "Cinderella has entered her villain arc. Error: {error}.",
+        "The robot is having a moment. Error: {error}.",
+        "This is not going well. Error: {error}.",
+    ],
+    "dock_error_templates": [
+        "The dock is being weird again. Problem: {error}.",
+        "Cinderella's parking spot has opinions. Problem: {error}.",
+        "Dock drama detected. Issue: {error}.",
+    ],
+    "specific_errors": {},
+}
 
 
 DEFAULT_SPEAKERS = {
@@ -138,44 +231,104 @@ DEFAULT_SPEAKERS = {
 
 
 class ControlState:
-    def __init__(self, path=CONTROL_STATE_PATH):
+    def __init__(self, path=CONTROL_STATE_PATH, profile=None):
         self.path = Path(path)
+        self.profile = profile
+        self._lock = threading.RLock()
         self.state = self._load()
 
-    def public_state(self):
-        state = deepcopy(self.state)
+    def feature_enabled(self, name):
+        with self._lock:
+            return bool(self.state.get("features", DOORBELL_FEATURES).get(name, False))
+
+    def is_muted(self):
+        with self._lock:
+            return bool(self.state.get("global_mute", False))
+
+    def cinderella_messages(self):
+        with self._lock:
+            settings = self.state.get("settings") or {}
+            return _normalize_cinderella_messages(settings.get("cinderella_messages"))
+
+    def public_state(self, include_messages=True):
+        with self._lock:
+            if include_messages:
+                state = deepcopy(self.state)
+            else:
+                state = {
+                    key: deepcopy(value)
+                    for key, value in self.state.items()
+                    if key != "settings"
+                }
+                raw_settings = self.state.get("settings") or {}
+                state["settings"] = {
+                    key: deepcopy(value)
+                    for key, value in raw_settings.items()
+                    if key != "cinderella_messages"
+                }
         state["ready"] = True
         state["chimes"]["available"] = self.available_chimes()
         settings = state.setdefault("settings", {})
+        state["agent_controls"] = {
+            "front": bool(settings.get("front_door_agent_enabled", False)),
+            "back": bool(settings.get("back_door_agent_enabled", False)),
+        }
+        state["gpt_live_motion_controls"] = {
+            "front": bool(settings.get("front_door_gpt_live_motion_enabled", False)),
+            "back": bool(settings.get("back_door_gpt_live_motion_enabled", False)),
+        }
+        settings["front_door_motion_mode"] = _resolved_motion_mode(settings, "front")
+        settings["back_door_motion_mode"] = _resolved_motion_mode(settings, "back")
         settings["gemini_configured"] = bool(settings.get("gemini_api_key"))
         settings["openai_configured"] = bool(settings.get("openai_api_key"))
+        settings["openai_live_pc_worker_configured"] = bool(
+            settings.get("openai_live_pc_worker_url") and settings.get("openai_live_pc_worker_token")
+        )
+        settings["elevenlabs_configured"] = bool(settings.get("elevenlabs_api_key"))
         settings["pushover_configured"] = bool(settings.get("pushover_user_key") and settings.get("pushover_api_token"))
         settings.pop("gemini_api_key", None)
         settings.pop("openai_api_key", None)
+        settings.pop("openai_live_pc_worker_token", None)
+        settings.pop("elevenlabs_api_key", None)
         settings.pop("pushover_user_key", None)
         settings.pop("pushover_api_token", None)
+        for key in ("front_door_stream_url", "back_door_stream_url"):
+            settings[key] = "configured" if settings.get(key) else ""
         return state
 
     def effective_config(self, base_config):
-        settings = self.state.get("settings") or {}
+        with self._lock:
+            settings = deepcopy(self.state.get("settings") or {})
+            features = dict(self.state.get("features", DOORBELL_FEATURES))
         base = getattr(base_config, "__dict__", {})
         return SimpleNamespace(
             **{
                 **base,
+                "enabled_features": features,
+                "tts_entity": settings.get("tts_entity", ""),
                 "external_base_url": settings.get("external_base_url") or getattr(base_config, "external_base_url", ""),
                 "speaker_base_url": settings.get("speaker_base_url") or getattr(base_config, "speaker_base_url", "") or _speaker_base_url(settings.get("external_base_url") or getattr(base_config, "external_base_url", "")),
                 "gemini_api_key": settings.get("gemini_api_key") or getattr(base_config, "gemini_api_key", ""),
                 "openai_api_key": settings.get("openai_api_key") or getattr(base_config, "openai_api_key", ""),
+                "openai_live_pc_worker_url": str(settings.get("openai_live_pc_worker_url") or "").strip(),
+                "openai_live_pc_worker_token": str(settings.get("openai_live_pc_worker_token") or "").strip(),
+                "elevenlabs_api_key": settings.get("elevenlabs_api_key") or "",
                 "pushover_user_key": settings.get("pushover_user_key") or getattr(base_config, "pushover_user_key", ""),
                 "pushover_api_token": settings.get("pushover_api_token") or getattr(base_config, "pushover_api_token", ""),
-                "ai_provider": settings.get("ai_provider") or "gemini",
-                "gemini_vision_model": settings.get("gemini_vision_model") or getattr(base_config, "gemini_vision_model", "gemini-3.5-flash"),
-                "gemini_live_model": settings.get("gemini_live_model") or "gemini-3.1-flash-live-preview",
-                "openai_vision_model": settings.get("openai_vision_model") or getattr(base_config, "openai_vision_model", "gpt-5.6-terra"),
+                "ai_provider": settings.get("ai_provider") or "openai",
+                "gemini_vision_model": settings.get("gemini_vision_model") or getattr(base_config, "gemini_vision_model", "gemini-4-hydrogen"),
+                "gemini_live_model": settings.get("gemini_live_model") or "gemini-3.8-live",
+                "openai_vision_model": normalize_openai_vision_model(
+                    settings.get("openai_vision_model") or getattr(base_config, "openai_vision_model", "")
+                ),
                 "front_door_stream_url": settings.get("front_door_stream_url") or "",
                 "back_door_stream_url": settings.get("back_door_stream_url") or "",
-                "front_door_live_stream_switch": settings.get("front_door_live_stream_switch") or "switch.front_door_live_stream",
-                "back_door_live_stream_switch": settings.get("back_door_live_stream_switch") or "switch.back_door_live_stream",
+                "front_door_video_source": settings.get("front_door_video_source") or "rtsp",
+                "back_door_video_source": settings.get("back_door_video_source") or "rtsp",
+                "front_door_camera_entity": settings.get("front_door_camera_entity") or "",
+                "back_door_camera_entity": settings.get("back_door_camera_entity") or "",
+                "front_door_live_stream_switch": settings.get("front_door_live_stream_switch") or "",
+                "back_door_live_stream_switch": settings.get("back_door_live_stream_switch") or "",
                 "front_door_photo_prompt": settings.get("front_door_photo_prompt") or "",
                 "back_door_photo_prompt": settings.get("back_door_photo_prompt") or "",
                 "doorbell_video_prompt": settings.get("doorbell_video_prompt") or "",
@@ -186,29 +339,47 @@ class ControlState:
                 "live_speaker_chunk_seconds": int(settings.get("live_speaker_chunk_seconds") or 2),
                 "doorbell_live_video_frames": int(settings.get("doorbell_live_video_frames") or 4),
                 "doorbell_dedupe_seconds": int(settings.get("doorbell_dedupe_seconds") or 30),
+                "front_door_gpt_live_motion_enabled": bool(settings.get("front_door_gpt_live_motion_enabled", False)),
+                "back_door_gpt_live_motion_enabled": bool(settings.get("back_door_gpt_live_motion_enabled", False)),
+                "front_door_motion_mode": _resolved_motion_mode(settings, "front"),
+                "back_door_motion_mode": _resolved_motion_mode(settings, "back"),
+                "openai_live_motion_voice": settings.get("openai_live_motion_voice") or "marin",
+                "openai_live_motion_seconds": int(settings.get("openai_live_motion_seconds") or 15),
+                "openai_live_motion_cooldown_seconds": int(settings.get("openai_live_motion_cooldown_seconds") or 90),
+                "openai_live_pushover_summary_enabled": bool(settings.get("openai_live_pushover_summary_enabled", False)),
+                "openai_live_focus": str(settings.get("openai_live_focus") or "balanced").strip().lower(),
+                "openai_live_early_stop_seconds": int(settings.get("openai_live_early_stop_seconds") or 0),
+                "motion_quiet_hours_enabled": bool(settings.get("motion_quiet_hours_enabled", False)),
+                "motion_quiet_start_hour": int(settings.get("motion_quiet_start_hour") if settings.get("motion_quiet_start_hour") is not None else 22),
+                "motion_quiet_end_hour": int(settings.get("motion_quiet_end_hour") if settings.get("motion_quiet_end_hour") is not None else 7),
                 "fridge_stale_minutes": int(settings.get("fridge_stale_minutes") or 45),
                 "vacuum_repeat_quiet_minutes": int(settings.get("vacuum_repeat_quiet_minutes") or 20),
                 "vacuum_announce_events": list(settings.get("vacuum_announce_events") or []),
+                "cinderella_messages": _normalize_cinderella_messages(settings.get("cinderella_messages")),
                 "tts_engine": settings.get("tts_engine") or "home_assistant",
-                "gemini_tts_model": settings.get("gemini_tts_model") or "gemini-3.1-flash-tts-preview",
+                "gemini_tts_model": settings.get("gemini_tts_model") or "gemini-3.8-flash-tts",
                 "gemini_tts_voice": settings.get("gemini_tts_voice") or "Sulafat",
                 "gemini_tts_speed": settings.get("gemini_tts_speed") or "fast",
                 "gemini_tts_style": settings.get("gemini_tts_style") or "warm, clear, friendly",
                 "gemini_tts_keep_warm": bool(settings.get("gemini_tts_keep_warm", False)),
                 "gemini_tts_min_interval_seconds": int(settings.get("gemini_tts_min_interval_seconds") or 0),
-                "openai_tts_model": settings.get("openai_tts_model") or "gpt-4o-mini-tts",
+                "openai_tts_model": settings.get("openai_tts_model") or "gpt-realtime-2.1-mini",
                 "openai_tts_voice": settings.get("openai_tts_voice") or "coral",
                 "openai_tts_speed": settings.get("openai_tts_speed") or "fast",
                 "openai_tts_instructions": settings.get("openai_tts_instructions") or "Warm, clear, friendly home assistant voice.",
+                "elevenlabs_tts_voice_id": settings.get("elevenlabs_tts_voice_id") or "",
+                "elevenlabs_emotion_enabled": bool(settings.get("elevenlabs_emotion_enabled", True)),
             }
         )
 
     def speaker_targets(self, category):
         category = str(category or "utilities").strip().lower()
-        if self.state.get("global_mute"):
-            return {"ha": [], "sonos": [], "alexa": []}
+        with self._lock:
+            if self.state.get("global_mute"):
+                return {"ha": [], "sonos": [], "alexa": []}
+            speakers_snapshot = deepcopy(self.state.get("speakers") or {})
         targets = {"ha": [], "sonos": [], "alexa": []}
-        for _name, speaker in (self.state.get("speakers") or {}).items():
+        for _name, speaker in speakers_snapshot.items():
             if not speaker.get("enabled", True):
                 continue
             if category == "all":
@@ -226,35 +397,39 @@ class ControlState:
         return targets
 
     def set_armed(self, armed):
-        self.state["armed"] = bool(armed)
-        self._save()
-        return self.public_state()
+        with self._lock:
+            self.state["armed"] = bool(armed)
+            self._save()
+            return self.public_state()
 
     def set_global_mute(self, muted):
-        self.state["global_mute"] = bool(muted)
-        self._save()
-        return self.public_state()
+        with self._lock:
+            self.state["global_mute"] = bool(muted)
+            self._save()
+            return self.public_state()
 
     def set_speaker_enabled(self, speaker_name, enabled):
         name = unquote(str(speaker_name or "")).strip().lower()
-        speakers = self.state.setdefault("speakers", {})
-        if name not in speakers:
-            return None
-        speakers[name]["enabled"] = bool(enabled)
-        self._save()
-        return self.public_state()
+        with self._lock:
+            speakers = self.state.setdefault("speakers", {})
+            if name not in speakers:
+                return None
+            speakers[name]["enabled"] = bool(enabled)
+            self._save()
+            return self.public_state()
 
     def set_speaker_route(self, speaker_name, route, enabled):
         route = str(route or "").strip().lower()
         if route not in {"doorbell", "fridge", "utilities"}:
             return None
         name = unquote(str(speaker_name or "")).strip().lower()
-        speakers = self.state.setdefault("speakers", {})
-        if name not in speakers:
-            return None
-        speakers[name][route] = bool(enabled)
-        self._save()
-        return self.public_state()
+        with self._lock:
+            speakers = self.state.setdefault("speakers", {})
+            if name not in speakers:
+                return None
+            speakers[name][route] = bool(enabled)
+            self._save()
+            return self.public_state()
 
     def upsert_speaker(self, name, speaker_id, speaker_type, enabled=True, routes=None):
         name = str(name or "").strip().lower()
@@ -263,30 +438,33 @@ class ControlState:
         if not name or not speaker_id or speaker_type not in {"ha", "sonos", "alexa"}:
             return None
         routes = routes if isinstance(routes, dict) else {}
-        self.state.setdefault("speakers", {})[name] = {
-            "id": speaker_id,
-            "type": speaker_type,
-            "enabled": bool(enabled),
-            "doorbell": bool(routes.get("doorbell", True)),
-            "fridge": bool(routes.get("fridge", True)),
-            "utilities": bool(routes.get("utilities", True)),
-        }
-        self._save()
-        return self.public_state()
+        with self._lock:
+            self.state.setdefault("speakers", {})[name] = {
+                "id": speaker_id,
+                "type": speaker_type,
+                "enabled": bool(enabled),
+                "doorbell": bool(routes.get("doorbell", True)),
+                "fridge": bool(routes.get("fridge", True)),
+                "utilities": bool(routes.get("utilities", True)),
+            }
+            self._save()
+            return self.public_state()
 
     def delete_speaker(self, speaker_name):
         name = unquote(str(speaker_name or "")).strip().lower()
-        speakers = self.state.setdefault("speakers", {})
-        if name not in speakers:
-            return None
-        speakers.pop(name)
-        self._save()
-        return self.public_state()
+        with self._lock:
+            speakers = self.state.setdefault("speakers", {})
+            if name not in speakers:
+                return None
+            speakers.pop(name)
+            self._save()
+            return self.public_state()
 
     def set_ice_maker_enabled(self, enabled):
-        self.state.setdefault("ice_maker", {})["enabled"] = bool(enabled)
-        self._save()
-        return self.public_state()
+        with self._lock:
+            self.state.setdefault("ice_maker", {})["enabled"] = bool(enabled)
+            self._save()
+            return self.public_state()
 
     def set_chime(self, event_name, filename):
         event_name = str(event_name or "").strip().lower()
@@ -302,20 +480,122 @@ class ControlState:
         filename = _safe_filename(filename)
         if filename and filename not in self.available_chimes():
             return None
-        self.state.setdefault("chimes", {}).setdefault("events", {})[event_name] = filename
-        self._save()
-        return self.public_state()
+        with self._lock:
+            self.state.setdefault("chimes", {}).setdefault("events", {})[event_name] = filename
+            self._save()
+            return self.public_state()
 
     def set_settings(self, payload):
+        with self._lock:
+            return self._set_settings_locked(payload)
+
+    def _set_settings_locked(self, payload):
         settings = self.state.setdefault("settings", {})
+        door_keys = (
+            "front_door_video_source", "back_door_video_source",
+            "front_door_camera_entity", "back_door_camera_entity",
+            "front_door_trigger", "back_door_trigger",
+            "front_door_motion_trigger", "back_door_motion_trigger",
+            "front_door_agent_confirm_entity", "back_door_agent_confirm_entity",
+            "back_door_enabled", "doorbell_listener_enabled", "doorbell_motion_enabled",
+            "front_door_agent_enabled", "back_door_agent_enabled",
+            "front_door_motion_descriptions_enabled", "back_door_motion_descriptions_enabled",
+            "front_door_gpt_live_motion_enabled", "back_door_gpt_live_motion_enabled",
+            "front_door_motion_mode", "back_door_motion_mode",
+        )
+        proposed = {**settings, **{key: payload[key] for key in door_keys if key in payload}}
+        for door in ("front", "back"):
+            mode_key = f"{door}_door_motion_mode"
+            gpt_key = f"{door}_door_gpt_live_motion_enabled"
+            desc_key = f"{door}_door_motion_descriptions_enabled"
+            if mode_key in payload:
+                mode_val = str(payload.get(mode_key) or "off").strip().lower()
+                if mode_val not in MOTION_MODES:
+                    raise ValueError(f"Select a valid motion mode for the {door} door.")
+                proposed[mode_key] = mode_val
+                proposed[gpt_key] = mode_val == "gpt_live"
+                proposed[desc_key] = mode_val == "pushover_context"
+            elif gpt_key in payload or desc_key in payload:
+                gpt_on = _payload_bool(proposed.get(gpt_key))
+                desc_on = _payload_bool(proposed.get(desc_key))
+                if gpt_on:
+                    proposed[mode_key] = "gpt_live"
+                elif desc_on:
+                    proposed[mode_key] = "pushover_context"
+                elif str(proposed.get(mode_key) or "") != "still_photo_announce":
+                    proposed[mode_key] = "off"
+            else:
+                proposed[mode_key] = _resolved_motion_mode(proposed, door)
+        for door in ("front", "back"):
+            confirmation = str(proposed.get(f"{door}_door_agent_confirm_entity") or "").strip()
+            if confirmation and not confirmation.startswith("binary_sensor."):
+                raise ValueError(f"Select a binary doorbell press sensor for the {door} door.")
+            if _payload_bool(proposed.get(f"{door}_door_motion_descriptions_enabled")):
+                if proposed.get(f"{door}_door_video_source") != "ring_native":
+                    raise ValueError(f"Select a native Ring camera for the {door} motion description.")
+                if door == "back" and not _payload_bool(proposed.get("back_door_enabled")):
+                    raise ValueError("Enable the second doorbell before its motion description.")
+            if proposed.get(f"{door}_door_motion_mode") == "still_photo_announce":
+                if proposed.get(f"{door}_door_video_source") != "ring_native":
+                    raise ValueError(f"Select a native Ring camera for {door} door spoken still-photo motion.")
+                if door == "back" and not _payload_bool(proposed.get("back_door_enabled")):
+                    raise ValueError("Enable the second doorbell before enabling its spoken motion alerts.")
+            if _payload_bool(proposed.get(f"{door}_door_gpt_live_motion_enabled")):
+                if proposed.get(f"{door}_door_video_source") != "ring_native":
+                    raise ValueError(f"Select a native Ring camera for {door} door GPT Live motion narration.")
+                if door == "back" and not _payload_bool(proposed.get("back_door_enabled")):
+                    raise ValueError("Enable the second doorbell before enabling its GPT Live motion narration.")
+            if _payload_bool(proposed.get(f"{door}_door_agent_enabled")):
+                if not _payload_bool(proposed.get("doorbell_listener_enabled")):
+                    raise ValueError("Enable the Ring doorbell press listener before starting the agent automatically.")
+                if door == "back" and not _payload_bool(proposed.get("back_door_enabled")):
+                    raise ValueError("Enable the second doorbell before starting its agent.")
+                if proposed.get(f"{door}_door_video_source") != "ring_native":
+                    raise ValueError(f"Select a native Ring camera for the {door} door agent.")
+        for door in ("front", "back"):
+            source = str(proposed.get(f"{door}_door_video_source") or "rtsp").strip().lower()
+            if source not in {"rtsp", "ring_native"}:
+                raise ValueError("Select an available doorbell video source.")
+            if source != "ring_native" or (door == "back" and not _payload_bool(proposed.get("back_door_enabled"))):
+                continue
+            camera = str(proposed.get(f"{door}_door_camera_entity") or "").strip()
+            trigger = str(proposed.get(f"{door}_door_trigger") or "").strip()
+            if camera and (not camera.startswith("camera.") or not camera.endswith("_live_view")):
+                raise ValueError(f"Select a Ring live-view camera for the {door} door.")
+            if trigger and (not trigger.startswith("event.") or not trigger.endswith("_ding")):
+                raise ValueError(f"Select a Ring ding event for the {door} door.")
+            if _payload_bool(proposed.get("doorbell_listener_enabled")) and (not camera or not trigger):
+                raise ValueError(f"Select a Ring live-view camera and ding event for the {door} door before enabling automatic alerts.")
+            motion = str(proposed.get(f"{door}_door_motion_trigger") or "").strip()
+            if motion and (not motion.startswith("event.") or not motion.endswith("_motion")):
+                raise ValueError(f"Select a Ring motion event for the {door} door.")
+            if _payload_bool(proposed.get("doorbell_motion_enabled")) and not motion:
+                raise ValueError(f"Select a Ring motion event for the {door} door before enabling motion alerts.")
+            if _payload_bool(proposed.get(f"{door}_door_motion_descriptions_enabled")):
+                if not _payload_bool(proposed.get("doorbell_listener_enabled")) or not motion or not camera:
+                    raise ValueError(f"Set up the {door} Ring camera and motion event before enabling visual motion alerts.")
+            if proposed.get(f"{door}_door_motion_mode") == "still_photo_announce":
+                if not _payload_bool(proposed.get("doorbell_listener_enabled")) or not motion or not camera:
+                    raise ValueError(f"Set up the {door} Ring camera and motion event before enabling spoken still-photo motion.")
+            if _payload_bool(proposed.get(f"{door}_door_gpt_live_motion_enabled")):
+                if not _payload_bool(proposed.get("doorbell_listener_enabled")) or not motion or not camera:
+                    raise ValueError(f"Set up the {door} Ring camera and motion event before enabling GPT Live motion narration.")
+        updated_messages = _cinderella_messages_from_payload(payload, settings.get("cinderella_messages"))
         for key in [
             "external_base_url",
             "speaker_base_url",
             "gemini_vision_model",
             "gemini_live_model",
-            "openai_vision_model",
             "front_door_stream_url",
             "back_door_stream_url",
+            "front_door_camera_entity",
+            "back_door_camera_entity",
+            "front_door_trigger",
+            "back_door_trigger",
+            "front_door_motion_trigger",
+            "back_door_motion_trigger",
+            "front_door_agent_confirm_entity",
+            "back_door_agent_confirm_entity",
             "front_door_live_stream_switch",
             "back_door_live_stream_switch",
             "front_door_photo_prompt",
@@ -325,15 +605,27 @@ class ControlState:
             "gemini_tts_style",
             "openai_tts_model",
             "openai_tts_instructions",
+            "elevenlabs_tts_voice_id",
         ]:
             if key in payload:
                 settings[key] = str(payload.get(key) or "").strip().rstrip("/")
+        if "openai_vision_model" in payload:
+            settings["openai_vision_model"] = normalize_openai_vision_model(payload.get("openai_vision_model"))
         if "ai_provider" in payload:
             provider = str(payload.get("ai_provider") or "gemini").strip().lower()
             settings["ai_provider"] = provider if provider in {"gemini", "openai"} else "gemini"
         if "tts_engine" in payload:
             engine = str(payload.get("tts_engine") or "home_assistant").strip().lower()
-            settings["tts_engine"] = engine if engine in {"home_assistant", "gemini", "openai"} else "home_assistant"
+            settings["tts_engine"] = engine if engine in {"home_assistant", "gemini", "openai", "elevenlabs"} else "home_assistant"
+        if "elevenlabs_emotion_enabled" in payload:
+            settings["elevenlabs_emotion_enabled"] = _payload_bool(payload.get("elevenlabs_emotion_enabled"))
+        if "openai_live_pushover_summary_enabled" in payload:
+            settings["openai_live_pushover_summary_enabled"] = _payload_bool(payload.get("openai_live_pushover_summary_enabled"))
+        if "openai_live_focus" in payload:
+            focus = str(payload.get("openai_live_focus") or "balanced").strip().lower()
+            settings["openai_live_focus"] = focus if focus in {"balanced", "people_packages", "deliveries", "security"} else "balanced"
+        if "motion_quiet_hours_enabled" in payload:
+            settings["motion_quiet_hours_enabled"] = _payload_bool(payload.get("motion_quiet_hours_enabled"))
         if "gemini_tts_voice" in payload:
             voice = str(payload.get("gemini_tts_voice") or "Sulafat").strip()
             settings["gemini_tts_voice"] = voice if voice in GEMINI_TTS_VOICES else "Sulafat"
@@ -343,6 +635,10 @@ class ControlState:
         if "openai_tts_voice" in payload:
             voice = str(payload.get("openai_tts_voice") or "coral").strip().lower()
             settings["openai_tts_voice"] = voice if voice in OPENAI_TTS_VOICES else "coral"
+        if "openai_live_motion_voice" in payload:
+            from .openai_live import VOICES as OPENAI_LIVE_VOICES
+            voice = str(payload.get("openai_live_motion_voice") or "marin").strip().lower()
+            settings["openai_live_motion_voice"] = voice if voice in OPENAI_LIVE_VOICES else "marin"
         if "openai_tts_speed" in payload:
             speed = str(payload.get("openai_tts_speed") or "normal").strip().lower()
             settings["openai_tts_speed"] = speed if speed in {"slow", "normal", "fast", "very_fast"} else "normal"
@@ -351,6 +647,30 @@ class ControlState:
         if "doorbell_video_mode" in payload:
             mode = str(payload.get("doorbell_video_mode") or "fast").strip().lower()
             settings["doorbell_video_mode"] = mode if mode in {"fast", "smart", "live", "detailed", "manual"} else "fast"
+        for key in ("back_door_enabled", "doorbell_listener_enabled", "doorbell_motion_enabled",
+                    "front_door_agent_enabled", "back_door_agent_enabled",
+                    "front_door_motion_descriptions_enabled", "back_door_motion_descriptions_enabled",
+                    "front_door_gpt_live_motion_enabled", "back_door_gpt_live_motion_enabled"):
+            if key in payload:
+                settings[key] = _payload_bool(payload[key])
+        for door in ("front", "back"):
+            mode_key = f"{door}_door_motion_mode"
+            gpt_key = f"{door}_door_gpt_live_motion_enabled"
+            desc_key = f"{door}_door_motion_descriptions_enabled"
+            if mode_key in payload:
+                mode_val = str(proposed.get(mode_key) or "off")
+                settings[mode_key] = mode_val
+                settings[gpt_key] = mode_val == "gpt_live"
+                settings[desc_key] = mode_val == "pushover_context"
+            elif gpt_key in payload or desc_key in payload:
+                settings[mode_key] = proposed.get(mode_key, _resolved_motion_mode(settings, door))
+        for door in ("front", "back"):
+            key = f"{door}_door_video_source"
+            if key in payload:
+                source = str(payload[key] or "").strip().lower()
+                if source not in {"rtsp", "ring_native"}:
+                    raise ValueError("Select an available doorbell video source.")
+                settings[key] = source
         styles = dict(settings.get("ai_description_styles") or {})
         custom = dict(settings.get("ai_custom_descriptions") or {})
         if "ai_style_default" in payload:
@@ -378,6 +698,11 @@ class ControlState:
             ("doorbell_live_video_seconds", 25, 120),
             ("live_speaker_chunk_seconds", 1, 5),
             ("doorbell_live_video_frames", 2, 6),
+            ("openai_live_motion_seconds", 15, 60),
+            ("openai_live_motion_cooldown_seconds", 30, 600),
+            ("openai_live_early_stop_seconds", 0, 30),
+            ("motion_quiet_start_hour", 0, 23),
+            ("motion_quiet_end_hour", 0, 23),
             ("fridge_stale_minutes", 5, 240),
             ("vacuum_repeat_quiet_minutes", 1, 240),
             ("gemini_tts_min_interval_seconds", 0, 600),
@@ -388,6 +713,8 @@ class ControlState:
             settings["vacuum_cleaning_mode"] = _normalize_vacuum_cleaning_mode(payload.get("vacuum_cleaning_mode"))
         if "vacuum_announce_events" in payload:
             settings["vacuum_announce_events"] = _csv_list(payload.get("vacuum_announce_events"))
+        if updated_messages is not None:
+            settings["cinderella_messages"] = updated_messages
         if str(payload.get("gemini_api_key") or "").strip():
             settings["gemini_api_key"] = str(payload.get("gemini_api_key") or "").strip()
         if _payload_bool(payload.get("clear_gemini_api_key", False)):
@@ -396,6 +723,17 @@ class ControlState:
             settings["openai_api_key"] = str(payload.get("openai_api_key") or "").strip()
         if _payload_bool(payload.get("clear_openai_api_key", False)):
             settings["openai_api_key"] = ""
+        if "openai_live_pc_worker_url" in payload:
+            settings["openai_live_pc_worker_url"] = str(payload.get("openai_live_pc_worker_url") or "").strip()
+        if str(payload.get("openai_live_pc_worker_token") or "").strip():
+            settings["openai_live_pc_worker_token"] = str(payload.get("openai_live_pc_worker_token") or "").strip()
+        if _payload_bool(payload.get("clear_openai_live_pc_worker", False)):
+            settings["openai_live_pc_worker_url"] = ""
+            settings["openai_live_pc_worker_token"] = ""
+        if str(payload.get("elevenlabs_api_key") or "").strip():
+            settings["elevenlabs_api_key"] = str(payload.get("elevenlabs_api_key") or "").strip()
+        if _payload_bool(payload.get("clear_elevenlabs_api_key", False)):
+            settings["elevenlabs_api_key"] = ""
         if str(payload.get("pushover_user_key") or "").strip():
             settings["pushover_user_key"] = str(payload.get("pushover_user_key") or "").strip()
         if str(payload.get("pushover_api_token") or "").strip():
@@ -421,18 +759,16 @@ class ControlState:
                 event_name = "freezer_closed" if "freezer" in appliance else "fridge_closed"
         if not event_name:
             return ""
-        filename = self.state.get("chimes", {}).get("events", {}).get(event_name, "")
+        with self._lock:
+            filename = self.state.get("chimes", {}).get("events", {}).get(event_name, "")
+        filename = _safe_filename(filename)
         return filename if filename in self.available_chimes() else ""
 
     def available_chimes(self):
         try:
             CHIMES_DIR.mkdir(parents=True, exist_ok=True)
             _sync_media_chimes()
-            return sorted(
-                item.name
-                for item in CHIMES_DIR.iterdir()
-                if item.is_file() and item.suffix.lower() in ALLOWED_CHIME_SUFFIXES
-            )
+            return _available_chime_names()
         except OSError as exc:
             LOGGER.warning("Could not list chimes: %s", exc)
             return []
@@ -461,10 +797,11 @@ class ControlState:
             media_path = MEDIA_CHIMES_DIR / filename
             if media_path.exists():
                 media_path.unlink()
-            for event, selected in list(self.state.setdefault("chimes", {}).setdefault("events", {}).items()):
-                if selected == filename:
-                    self.state["chimes"]["events"][event] = ""
-            self._save()
+            with self._lock:
+                for event, selected in list(self.state.setdefault("chimes", {}).setdefault("events", {}).items()):
+                    if selected == filename:
+                        self.state["chimes"]["events"][event] = ""
+                self._save()
         except OSError as exc:
             return {"ok": False, "message": f"Could not delete chime: {exc}"}
         return {"ok": True, "state": self.public_state()}
@@ -479,13 +816,36 @@ class ControlState:
                 "speaker_base_url": "",
                 "gemini_api_key": "",
                 "openai_api_key": "",
+                "openai_live_pc_worker_url": "",
+                "openai_live_pc_worker_token": "",
                 "pushover_user_key": "",
                 "pushover_api_token": "",
-                "ai_provider": "gemini",
-                "gemini_vision_model": "gemini-3.5-flash",
-                "openai_vision_model": "gpt-5.6-terra",
+                "ai_provider": "openai",
+                "gemini_vision_model": "gemini-4-hydrogen",
+                "openai_vision_model": DEFAULT_OPENAI_VISION_MODEL,
                 "front_door_stream_url": "",
                 "back_door_stream_url": "",
+                "front_door_video_source": "rtsp",
+                "back_door_video_source": "rtsp",
+                "front_door_agent_enabled": False,
+                "back_door_agent_enabled": False,
+                "front_door_motion_descriptions_enabled": False,
+                "back_door_motion_descriptions_enabled": False,
+                "front_door_gpt_live_motion_enabled": False,
+                "back_door_gpt_live_motion_enabled": False,
+                "front_door_motion_mode": "",
+                "back_door_motion_mode": "",
+                "openai_live_motion_voice": "marin",
+                "openai_live_motion_seconds": 15,
+                "openai_live_motion_cooldown_seconds": 90,
+                "openai_live_pushover_summary_enabled": False,
+                "openai_live_focus": "balanced",
+                "openai_live_early_stop_seconds": 0,
+                "motion_quiet_hours_enabled": False,
+                "motion_quiet_start_hour": 22,
+                "motion_quiet_end_hour": 7,
+                "front_door_camera_entity": "",
+                "back_door_camera_entity": "",
                 "front_door_live_stream_switch": "switch.front_door_live_stream",
                 "back_door_live_stream_switch": "switch.back_door_live_stream",
                 "front_door_photo_prompt": "",
@@ -523,17 +883,21 @@ class ControlState:
                     "drying",
                     "error",
                 ],
+                "cinderella_messages": deepcopy(DEFAULT_CINDERELLA_MESSAGES),
                 "tts_engine": "home_assistant",
-                "gemini_tts_model": "gemini-3.1-flash-tts-preview",
+                "gemini_tts_model": "gemini-3.8-flash-tts",
                 "gemini_tts_voice": "Sulafat",
                 "gemini_tts_speed": "fast",
                 "gemini_tts_style": "warm, clear, friendly",
                 "gemini_tts_keep_warm": False,
                 "gemini_tts_min_interval_seconds": 0,
-                "openai_tts_model": "gpt-4o-mini-tts",
+                "openai_tts_model": "gpt-realtime-2.1-mini",
                 "openai_tts_voice": "coral",
                 "openai_tts_speed": "fast",
                 "openai_tts_instructions": "Warm, clear, friendly home assistant voice.",
+                "elevenlabs_api_key": "",
+                "elevenlabs_tts_voice_id": "",
+                "elevenlabs_emotion_enabled": True,
             },
             "chimes": {
                 "events": {
@@ -549,12 +913,21 @@ class ControlState:
             "speakers": deepcopy(DEFAULT_SPEAKERS),
             "vacuum_rooms": {},
         }
+        loaded_successfully = False
         if self.path.exists():
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
+                if isinstance(loaded, dict) and loaded:
+                    for key in ("settings", "speakers", "chimes", "features"):
+                        if loaded.get(key) is not None and not isinstance(loaded[key], dict):
+                            raise ValueError(f"Invalid {key} in saved state")
+                    if not isinstance((loaded.get("chimes") or {}).get("events", {}), dict):
+                        raise ValueError("Invalid chime events in saved state")
+                    state["features"] = loaded.get("features") or {name: True for name in FEATURES}
+                    state["setup_complete"] = loaded.get("setup_complete", True)
+                    state["installation_profile"] = loaded.get("installation_profile", "legacy")
                     state.update({k: v for k, v in loaded.items() if k not in {"speakers", "settings", "chimes"}})
-                    speakers = deepcopy(DEFAULT_SPEAKERS)
+                    speakers = {}
                     for name, speaker in (loaded.get("speakers") or {}).items():
                         normalized = str(name or "").strip().lower()
                         if normalized:
@@ -568,39 +941,146 @@ class ControlState:
                     if isinstance(loaded.get("settings"), dict):
                         settings.update(loaded["settings"])
                     state["settings"] = settings
-            except (OSError, json.JSONDecodeError) as exc:
+                    loaded_successfully = True
+            except (OSError, ValueError) as exc:
                 LOGGER.warning("Could not read Viper Core control state: %s", exc)
+        if not loaded_successfully and self.profile != "legacy":
+            state["features"] = dict(DOORBELL_FEATURES)
+            state["installation_profile"] = "doorbells"
+            state["setup_complete"] = False
+            state["speakers"] = {}
+            state["settings"].update({
+                "front_door_video_source": "ring_native", "back_door_video_source": "ring_native",
+                "front_door_live_stream_switch": "", "back_door_live_stream_switch": "",
+                "doorbell_listener_enabled": False, "back_door_enabled": False,
+                "doorbell_motion_enabled": False,
+                "front_door_agent_enabled": False, "back_door_agent_enabled": False,
+                "front_door_motion_descriptions_enabled": False,
+                "back_door_motion_descriptions_enabled": False,
+                "front_door_trigger": "", "back_door_trigger": "",
+                "front_door_motion_trigger": "", "back_door_motion_trigger": "", "tts_entity": "",
+                "cinderella_messages": {key: ["Vacuum status changed."] for key in CINDERELLA_MESSAGE_BUCKETS},
+            })
+            state["settings"]["cinderella_messages"]["specific_errors"] = {}
+        elif not loaded_successfully:
+            state["features"] = {name: True for name in FEATURES}
+            state["installation_profile"] = "legacy"
+            state["setup_complete"] = True
         return state
 
     def vacuum_rooms(self, entity_id):
-        rooms = (self.state.get("vacuum_rooms") or {}).get(str(entity_id or "").strip(), [])
-        return _sanitize_vacuum_rooms(rooms)
+        with self._lock:
+            rooms = (self.state.get("vacuum_rooms") or {}).get(str(entity_id or "").strip(), [])
+            return _sanitize_vacuum_rooms(rooms)
 
     def set_vacuum_rooms(self, entity_id, rooms):
         entity_id = str(entity_id or "").strip()
         if not entity_id:
             return []
         sanitized = _sanitize_vacuum_rooms(rooms)
-        self.state.setdefault("vacuum_rooms", {})[entity_id] = sanitized
-        self._save()
+        with self._lock:
+            self.state.setdefault("vacuum_rooms", {})[entity_id] = sanitized
+            self._save()
         return sanitized
 
     def _save(self):
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(self.state, indent=2, sort_keys=True), encoding="utf-8")
-        except OSError as exc:
-            LOGGER.warning("Could not save Viper Core control state: %s", exc)
+        temporary_path = None
+        with self._lock:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                content = json.dumps(self.state, indent=2, sort_keys=True)
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as handle:
+                    temporary_path = Path(handle.name)
+                    handle.write(content)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary_path, self.path)
+                return True
+            except OSError as exc:
+                LOGGER.warning("Could not save Viper Core control state: %s", exc)
+                return False
+            finally:
+                if temporary_path is not None:
+                    temporary_path.unlink(missing_ok=True)
 
 
 class ControlApi:
     def __init__(self, control_state, ha_client):
         self.control_state = control_state
         self.ha = ha_client
+        self._hvac_commands = {}
+        self._hvac_history = []
+        self._hvac_lock = threading.Lock()
+        self._hvac_status_lock = threading.Lock()
+
+    def public_state(self, include_messages=True):
+        try:
+            state = self.control_state.public_state(include_messages=include_messages)
+        except TypeError:
+            state = self.control_state.public_state()
+        if getattr(self, "events", None):
+            state["agent_sessions"] = self.events.ring_agent_status()
+            state["gpt_live_motion"] = self.events.gpt_live_motion_status()
+        if not self.control_state.feature_enabled("ice_maker") or not self.ha.available():
+            return state
+        try:
+            observed = str((self.ha.get_state(ICE_MAKER) or {}).get("state") or "").lower()
+        except Exception:
+            observed = "unknown"
+        ice_maker = state.setdefault("ice_maker", {})
+        ice_maker["observed_state"] = observed
+        if observed in {"on", "off"}:
+            ice_maker["enabled"] = observed == "on"
+        return state
+
+    def hvac_commands(self):
+        with self._hvac_status_lock:
+            return deepcopy(self._hvac_commands)
+
+    def hvac_history(self):
+        with self._hvac_status_lock:
+            return deepcopy(self._hvac_history)
+
+    def _record_hvac_command(self, entity_id, result):
+        with self._hvac_status_lock:
+            self._hvac_commands[entity_id] = deepcopy(result)
+
+    def _instantpot_client(self):
+        directory = Path("/media/viper-instantpot-bridge")
+        fd = os.open(directory / "token", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) & 0o077 or info.st_size > 128):
+                raise PermissionError("Invalid bridge credential permissions")
+            token = os.read(fd, 129).decode("ascii")
+        finally:
+            os.close(fd)
+        return InstantPotBridgeClient("172.30.32.1", 18443, token, str(directory / "certificate.pem"), timeout=30)
 
     def handle_get(self, path):
+        if path == "/api/instantpot/status":
+            try:
+                return self._instantpot_client().status()
+            except (OSError, ValueError, TypeError):
+                return {"ok": False, "message": "Instant Pot connection is not configured or unavailable."}
+        if path == "/api/hatch/status":
+            return self.hatch.status()
+        if path == "/api/hatch/summary":
+            return self.hatch.summary()
+        if path == "/api/hatch/shadow":
+            return self.hatch.shadow_debug()
+        if path == "/api/control/elevenlabs/voices":
+            try:
+                return {"ok": True, "voices": tts.list_elevenlabs_voices(self.control_state.state["settings"].get("elevenlabs_api_key"))}
+            except Exception as exc:
+                return {"ok": False, "message": str(exc), "voices": []}
+        if path == "/api/control/hvac/status":
+            return {"ok": True, "commands": self.hvac_commands()}
         if path == "/api/control/state":
-            return self.control_state.public_state()
+            return self.public_state(include_messages=False)
+        if path == "/api/control/cinderella-messages":
+            return {"ok": True, "cinderella_messages": self.control_state.cinderella_messages()}
         if path == "/api/chimes":
             return {"ok": True, "chimes": self.control_state.available_chimes()}
         if path.startswith("/api/doorbell/debug/"):
@@ -619,12 +1099,12 @@ class ControlApi:
         filename = _safe_filename(filename)
         if not filename:
             return None
-        path = CHIMES_DIR / filename
-        try:
-            if path.exists() and path.is_file():
-                return path
-        except OSError:
-            return None
+        for path in (CHIMES_DIR / filename, MEDIA_CHIMES_DIR / filename):
+            try:
+                if path.exists() and path.is_file():
+                    return path
+            except OSError:
+                continue
         return None
 
     def diagnostic_file_path(self, filename):
@@ -634,14 +1114,31 @@ class ControlApi:
         return self.control_state.save_chime_file(filename, content)
 
     def handle_post(self, path, payload):
+        if path == "/api/instantpot/action":
+            try:
+                return self._instantpot_client().action(payload)
+            except (OSError, ValueError, TypeError):
+                return {"ok": False, "message": "Instant Pot connection is not configured or unavailable."}
+        if path == "/api/hatch/action":
+            return self.hatch.status(payload)
+        if path.startswith("/api/setup/") and getattr(self, "setup_service", None):
+            return self.setup_service.handle(path.rsplit("/", 1)[-1], payload)
+        for prefix, feature in (("/api/control/hvac", "hvac"), ("/api/control/vacuum", "vacuum"), ("/api/control/ice_maker", "ice_maker")):
+            if path.startswith(prefix) and not self.control_state.feature_enabled(feature):
+                return {"ok": False, "message": "This feature is disabled for this installation."}
         state = _payload_bool(payload)
         if path == "/api/control/armed":
             return {"ok": True, "state": self.control_state.set_armed(state)}
         if path == "/api/control/global_mute":
-            return {"ok": True, "state": self.control_state.set_global_mute(state)}
+            updated = self.control_state.set_global_mute(state)
+            if state and getattr(self, "events", None):
+                self.events.stop_gpt_live_motion(reason="global_mute")
+            return {"ok": True, "state": updated}
         if path == "/api/control/ice_maker/enabled":
-            self._set_ice_maker(state)
-            return {"ok": True, "state": self.control_state.set_ice_maker_enabled(state)}
+            result = self._set_ice_maker(state)
+            actual_state = result.get("state_matches", state)
+            self.control_state.set_ice_maker_enabled(actual_state)
+            return {"ok": bool(result.get("ok")), "message": result.get("message", ""), "state": self.public_state()}
         if path == "/api/control/speakers":
             updated = self.control_state.upsert_speaker(
                 payload.get("name"),
@@ -659,9 +1156,36 @@ class ControlApi:
                 return {"ok": False, "message": "Unknown chime event or chime file."}
             return {"ok": True, "state": updated}
         if path == "/api/control/settings":
-            return {"ok": True, "state": self.control_state.set_settings(payload)}
+            try:
+                state = self.control_state.set_settings(payload)
+                if getattr(self, "events", None):
+                    for door in ("front", "back"):
+                        key = f"{door}_door_agent_enabled"
+                        if key in payload and not _payload_bool(payload[key]):
+                            self.events.stop_ring_agent(door)
+                        motion_key = f"{door}_door_gpt_live_motion_enabled"
+                        motion_mode_key = f"{door}_door_motion_mode"
+                        if (motion_key in payload and not _payload_bool(payload[motion_key])) or (
+                            motion_mode_key in payload and str(payload.get(motion_mode_key) or "").strip().lower() != "gpt_live"
+                        ):
+                            self.events.stop_gpt_live_motion(door=door, reason="stopped_by_user")
+                return {"ok": True, "state": state}
+            except ValueError as exc:
+                return {"ok": False, "message": str(exc), "field": "cinderella_specific_errors_json"}
+        if path == "/api/doorbell/gpt-live-motion/stop":
+            door = str(payload.get("door") or "").strip().lower() or None
+            if door not in (None, "front", "back"):
+                return {"ok": False, "message": "Choose front or back door."}
+            stopped = self.events.stop_gpt_live_motion(door=door, reason="stopped_by_user") if getattr(self, "events", None) else False
+            return {
+                "ok": True,
+                "stopped": bool(stopped),
+                "message": "Stop requested for GPT Live motion narration." if stopped else "No GPT Live motion narration is currently running.",
+            }
         if path == "/api/control/hvac":
             return self._set_hvac(payload)
+        if path == "/api/control/hvac/resend":
+            return self._resend_hvac(payload)
         if path == "/api/control/vacuum":
             return self._vacuum_action(payload)
         if path == "/api/control/vacuum/entity":
@@ -713,7 +1237,7 @@ class ControlApi:
             }
         heat_pumps = []
         ok = True
-        for entity_id, name in HEAT_PUMP_UNITS:
+        for entity_id, name in HEAT_PUMP_UNITS if self.control_state.feature_enabled("hvac") else []:
             item = _read_entity(self.ha, entity_id)
             if not item.get("ok"):
                 ok = False
@@ -722,26 +1246,26 @@ class ControlApi:
                 "entity_id": entity_id,
                 **item,
             })
-        vacuum = _read_entity(self.ha, VACUUM_ENTITY)
-        vacuum_controls = self._vacuum_controls(VACUUM_ENTITY)
+        vacuum = _read_entity(self.ha, VACUUM_ENTITY) if self.control_state.feature_enabled("vacuum") else {}
+        vacuum_controls = self._vacuum_controls(VACUUM_ENTITY) if self.control_state.feature_enabled("vacuum") else []
         refrigerator = {
-            "ice_maker": _read_entity(self.ha, "switch.refrigerator_cubed_ice"),
-            "fridge_door": _read_entity(self.ha, "binary_sensor.refrigerator_fridge_door"),
-            "freezer_door": _read_entity(self.ha, "binary_sensor.refrigerator_freezer_door"),
-            "filter_usage": _read_entity(self.ha, "sensor.refrigerator_water_filter_usage"),
-            "filter_status": _read_entity(self.ha, "sensor.refrigerator_filter_status"),
-        }
+            "ice_maker": _read_entity(self.ha, ICE_MAKER),
+            "fridge_door": _read_entity(self.ha, FRIDGE_DOOR),
+            "freezer_door": _read_entity(self.ha, FREEZER_DOOR),
+            "filter_usage": _read_entity(self.ha, FILTER_USAGE),
+            "filter_status": _read_entity(self.ha, FILTER_STATUS),
+        } if self.control_state.feature_enabled("fridge") or self.control_state.feature_enabled("ice_maker") else {}
         airflow = []
-        for entity_id, name in HEAT_PUMP_AIRFLOW:
+        for entity_id, name in HEAT_PUMP_AIRFLOW if self.control_state.feature_enabled("hvac") else []:
             airflow.append({"name": name, "entity_id": entity_id, **_read_entity(self.ha, entity_id)})
-        ok = ok and vacuum.get("ok", False)
+        ok = ok and (not self.control_state.feature_enabled("vacuum") or vacuum.get("ok", False))
         return {
             "ok": ok,
             "message": "Device status refreshed." if ok else "One or more devices need attention.",
             "heat_pumps": heat_pumps,
             "airflow": airflow,
             "vacuum": vacuum,
-            "vacuum_status": _read_entity(self.ha, VACUUM_STATUS_ENTITY),
+            "vacuum_status": _read_entity(self.ha, VACUUM_STATUS_ENTITY) if self.control_state.feature_enabled("vacuum") else {},
             "vacuum_controls": vacuum_controls,
             "refrigerator": refrigerator,
             "timestamp": int(time.time()),
@@ -749,8 +1273,8 @@ class ControlApi:
 
     def _set_ice_maker(self, enabled):
         if not self.ha.available():
-            return
-        switch_entity = "switch.refrigerator_cubed_ice"
+            return {"ok": False, "message": "Home Assistant is not available.", "state_matches": False}
+        switch_entity = ICE_MAKER
         keep_on_entity = "input_boolean.keep_ice_maker_on"
         refill_entity = "input_boolean.ice_maker_auto_refill_running"
         counter_entity = "counter.ice_usage_counter"
@@ -759,13 +1283,27 @@ class ControlApi:
                 self.ha.call_service("input_boolean/turn_on", {"entity_id": keep_on_entity})
                 self.ha.call_service("input_boolean/turn_off", {"entity_id": refill_entity})
                 self.ha.call_service("counter/reset", {"entity_id": counter_entity})
-                self.ha.call_service("switch/turn_on", {"entity_id": switch_entity})
+                service = "switch/turn_on"
             else:
                 self.ha.call_service("input_boolean/turn_off", {"entity_id": keep_on_entity})
                 self.ha.call_service("input_boolean/turn_off", {"entity_id": refill_entity})
-                self.ha.call_service("switch/turn_off", {"entity_id": switch_entity})
+                service = "switch/turn_off"
+            desired = "on" if enabled else "off"
+            for attempt in range(1, 4):
+                self.ha.call_service(service, {"entity_id": switch_entity})
+                time.sleep(2)
+                self.ha.call_service("homeassistant/update_entity", {"entity_id": switch_entity})
+                time.sleep(1)
+                current = str((self.ha.get_state(switch_entity) or {}).get("state") or "unknown").lower()
+                if current == desired:
+                    return {"ok": True, "message": f"Ice maker is {desired}.", "state_matches": bool(enabled)}
+                LOGGER.info("Ice maker command attempt %s left %s at %s, wanted %s.", attempt, switch_entity, current, desired)
+            if enabled:
+                self.ha.call_service("input_boolean/turn_off", {"entity_id": keep_on_entity})
+            return {"ok": False, "message": f"Ice maker command did not stick; {switch_entity} is not {desired}.", "state_matches": not bool(enabled)}
         except Exception as exc:
             LOGGER.warning("Ice maker control failed: %s", exc)
+            return {"ok": False, "message": f"Ice maker control failed: {exc}", "state_matches": False}
 
     def _set_hvac(self, payload):
         mode = str(payload.get("mode") or "").strip().lower()
@@ -773,22 +1311,121 @@ class ControlApi:
         target = str(payload.get("entity_id") or "all").strip()
         entities = HEAT_PUMP_CLIMATES if target in {"", "all"} else [target]
         calls = []
+        if mode not in {"", "off", "cool", "heat"}:
+            return {"ok": False, "message": "Unsupported heat pump mode.", "entities": []}
+        if not mode and (temp is None or temp == ""):
+            return {"ok": False, "message": "Choose a heat pump mode or temperature.", "entities": []}
+        if mode != "off" and temp is not None and temp != "":
+            try:
+                temp = float(temp)
+                if not math.isfinite(temp):
+                    raise ValueError("Temperature must be finite.")
+            except (TypeError, ValueError):
+                return {"ok": False, "message": "Enter a valid heat pump temperature.", "entities": []}
+        if any(entity not in HEAT_PUMP_CLIMATES for entity in entities):
+            return {"ok": False, "message": "Choose a configured heat pump.", "entities": []}
+        if not self._hvac_lock.acquire(blocking=False):
+            return {"ok": False, "message": "A heat pump command is still running. Try again when it finishes."}
+        results = {}
         try:
             for entity_id in entities:
-                if mode == "off":
-                    self.ha.call_service("climate/turn_off", {"entity_id": entity_id})
+                item = {"status": "sending", "mode": mode, "temperature": temp if mode != "off" else None,
+                        "timestamp": int(time.time()), "message": "Sending", "confirmed": False}
+                results[entity_id] = item
+                self._record_hvac_command(entity_id, item)
+            for entity_id, item in results.items():
+                try:
+                    if mode == "off":
+                        self.ha.call_service("climate/turn_off", {"entity_id": entity_id})
+                    else:
+                        if temp not in {None, ""}:
+                            data = {"entity_id": entity_id, "temperature": temp}
+                            if mode:
+                                data["hvac_mode"] = mode
+                            self.ha.call_service("climate/set_temperature", data)
+                        elif mode:
+                            self.ha.call_service("climate/set_hvac_mode", {"entity_id": entity_id, "hvac_mode": mode})
                     calls.append(entity_id)
-                    continue
-                data = {"entity_id": entity_id}
-                if mode in {"cool", "heat"}:
-                    data["hvac_mode"] = mode
-                if temp not in {None, ""}:
-                    data["temperature"] = float(temp)
-                self.ha.call_service("climate/set_temperature", data)
-                calls.append(entity_id)
-        except Exception as exc:
-            return {"ok": False, "message": f"Heat pump command failed: {exc}", "entities": calls}
-        return {"ok": True, "message": f"Heat pump command sent to {len(calls)} unit(s).", "entities": calls}
+                    item.update(status="unconfirmed", message="Sent; could not confirm in Home Assistant")
+                except Exception as exc:
+                    item.update(status="failed", message=f"Command failed: {exc}")
+                self._record_hvac_command(entity_id, item)
+            # Read back HA state; infrared devices cannot confirm physical receipt.
+            for attempt in range(3):
+                pending = [entity for entity, item in results.items() if item["status"] == "unconfirmed"]
+                if not pending:
+                    break
+                if attempt:
+                    time.sleep(1)
+                for entity_id in pending:
+                    item = results[entity_id]
+                    try:
+                        observed = self.ha.get_state(entity_id) or {}
+                        observed_mode = observed.get("state")
+                        observed_temp = (observed.get("attributes") or {}).get("temperature")
+                        item.update(observed_mode=observed_mode, observed_temperature=observed_temp)
+                        matches = observed_mode not in {None, "unknown", "unavailable"}
+                        matches = matches and (not mode or observed_mode == mode)
+                        if mode != "off" and temp not in {None, ""}:
+                            matches = matches and _values_match(observed_temp, temp, numeric=True)
+                        if matches:
+                            item.update(status="confirmed", confirmed=True, message="Confirmed by Home Assistant")
+                    except Exception:
+                        item["message"] = "Sent; Home Assistant state could not be read"
+                    self._record_hvac_command(entity_id, item)
+            confirmed = sum(item["confirmed"] for item in results.values())
+            failed = sum(item["status"] == "failed" for item in results.values())
+            with self._hvac_status_lock:
+                self._hvac_history.extend({**deepcopy(item), "entity_id": entity} for entity, item in results.items())
+                self._hvac_history = self._hvac_history[-30:]
+            message = f"{confirmed} confirmed by Home Assistant; {len(results) - confirmed - failed} unconfirmed; {failed} failed."
+            return {"ok": confirmed == len(results), "confirmed": confirmed == len(results), "message": message,
+                    "entities": calls, "commands": results}
+        finally:
+            self._hvac_lock.release()
+
+    def _resend_hvac(self, payload):
+        proxy = str(payload.get("entity_id") or "").strip()
+        source = HEAT_PUMP_IR_SOURCES.get(proxy)
+        if source is None:
+            return {"ok": False, "message": "Choose one configured heat pump."}
+        if not self._hvac_lock.acquire(blocking=False):
+            return {"ok": False, "message": "A heat pump command is still running. Try again when it finishes."}
+        try:
+            try:
+                state = self.ha.get_state(source) or {}
+            except Exception as exc:
+                return {"ok": False, "message": f"Cannot read {source}: {exc}"}
+            mode = state.get("state")
+            attrs = state.get("attributes") or {}
+            if mode not in {"heat", "cool", "off"}:
+                return {"ok": False, "message": f"Cannot resend {source}: reported mode is {mode or 'missing'}. Choose Heat, Cool, or Off first."}
+            if mode == "off":
+                service, data = "climate/turn_off", {"entity_id": source}
+            else:
+                fan_mode = attrs.get("fan_mode")
+                if fan_mode not in (attrs.get("fan_modes") or []):
+                    return {"ok": False, "message": f"Cannot resend {source}: its fan setting is unavailable."}
+                service, data = "climate/set_fan_mode", {"entity_id": source, "fan_mode": fan_mode}
+            try:
+                self.ha.call_service(service, data)
+            except Exception as exc:
+                return {"ok": False, "message": f"IR resend failed: {exc}"}
+            item = {
+                "status": "sent",
+                "mode": mode,
+                "temperature": attrs.get("temperature"),
+                "timestamp": int(time.time()),
+                "message": "IR state resent; physical response not verified",
+                "confirmed": False,
+            }
+            self._record_hvac_command(proxy, item)
+            with self._hvac_status_lock:
+                self._hvac_history.append({**deepcopy(item), "entity_id": proxy})
+                self._hvac_history = self._hvac_history[-30:]
+            return {"ok": True, "message": item["message"], "entities": [proxy], "commands": {proxy: item}}
+        finally:
+            self._hvac_lock.release()
 
     def _vacuum_action(self, payload):
         action = str(payload.get("action") or "").strip().lower()
@@ -931,6 +1568,18 @@ class ControlApi:
         if not segments:
             return {"ok": False, "message": "Enter one or more room IDs first."}
         repeat = _clamped_int(payload.get("repeat"), 1, 1, 3)
+        try:
+            vacuum_state = str((self.ha.get_state(entity_id) or {}).get("state") or "unknown").lower()
+            status = ""
+            if entity_id == VACUUM_ENTITY:
+                status = str((self.ha.get_state(VACUUM_STATUS_ENTITY) or {}).get("state") or "unknown").lower()
+        except Exception as exc:
+            return {"ok": False, "message": f"Cannot check whether the vacuum is busy: {exc}"}
+        idle_states = {"docked", "idle"}
+        idle_statuses = {"charging", "charging_complete", "idle", "sleeping"}
+        if vacuum_state not in idle_states or (status and status not in idle_statuses):
+            detail = status if status and status not in idle_statuses else vacuum_state
+            return {"ok": False, "message": f"Room clean was not sent: the vacuum is {detail.replace('_', ' ')}. Let the current job finish or stop it first."}
         mode = self._set_saved_vacuum_mode(payload)
         try:
             self._apply_vacuum_cleaning_mode(entity_id, mode)
@@ -944,7 +1593,8 @@ class ControlApi:
             )
         except Exception as exc:
             return {"ok": False, "message": f"Room clean failed: {exc}"}
-        return {"ok": True, "message": f"Sent {_vacuum_mode_label(mode).lower()} room clean for {len(segments)} room(s), repeat {repeat}.", "segments": segments, "repeat": repeat, "mode": mode}
+        LOGGER.info("Requested room clean for %s: segments=%s repeat=%s mode=%s", entity_id, segments, repeat, mode)
+        return {"ok": True, "message": f"Requested {_vacuum_mode_label(mode).lower()} room clean for {len(segments)} room(s), repeat {repeat}; Roborock has not confirmed the route.", "segments": segments, "repeat": repeat, "mode": mode, "confirmed": False}
 
     def _set_saved_vacuum_mode(self, payload):
         mode = _normalize_vacuum_cleaning_mode(payload.get("vacuum_cleaning_mode") or payload.get("cleaning_mode") or self.control_state.state.get("settings", {}).get("vacuum_cleaning_mode"))
@@ -1010,6 +1660,8 @@ def _payload_bool(payload):
         value = payload.get("state")
     else:
         value = payload
+    if isinstance(value, (list, tuple)):
+        value = value[-1] if value else False
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "on", "yes", "enabled"}
     return bool(value)
@@ -1034,6 +1686,54 @@ def _csv_list(value):
     return [str(item).strip().lower() for item in items if str(item).strip()]
 
 
+def _line_list(value):
+    if isinstance(value, list):
+        items = value
+    else:
+        items = str(value or "").splitlines()
+    return [str(item).strip() for item in items if str(item).strip()]
+
+
+def _normalize_cinderella_messages(value):
+    source = value if isinstance(value, dict) else {}
+    normalized = deepcopy(DEFAULT_CINDERELLA_MESSAGES)
+    for bucket in CINDERELLA_MESSAGE_BUCKETS:
+        lines = _line_list(source.get(bucket))
+        if lines:
+            normalized[bucket] = lines
+    specific = source.get("specific_errors") if isinstance(source.get("specific_errors"), dict) else {}
+    normalized["specific_errors"] = {
+        str(name or "").strip().lower().replace(" ", "_"): _line_list(lines)
+        for name, lines in specific.items()
+        if str(name or "").strip() and _line_list(lines)
+    }
+    return normalized
+
+
+def _cinderella_messages_from_payload(payload, current):
+    if not any(key.startswith("cinderella_") for key in payload):
+        return None
+    messages = _normalize_cinderella_messages(current)
+    for bucket in CINDERELLA_MESSAGE_BUCKETS:
+        key = f"cinderella_{bucket}"
+        if key in payload:
+            lines = _line_list(payload.get(key))
+            messages[bucket] = lines or list(DEFAULT_CINDERELLA_MESSAGES[bucket])
+    if "cinderella_specific_errors_json" in payload:
+        raw = str(payload.get("cinderella_specific_errors_json") or "").strip()
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise ValueError("Specific Error Messages JSON is invalid. Use an object mapping error names to lists of phrases.") from exc
+            if not isinstance(parsed, dict) or any(not isinstance(lines, list) or any(not isinstance(line, str) for line in lines) for lines in parsed.values()):
+                raise ValueError("Specific Error Messages JSON must map error names to lists of text phrases.")
+            messages["specific_errors"] = _normalize_cinderella_messages({"specific_errors": parsed})["specific_errors"]
+        else:
+            messages["specific_errors"] = {}
+    return messages
+
+
 def _speaker_base_url(external_base_url):
     text = str(external_base_url or "").strip().rstrip("/")
     if text.startswith("http://100.") or text.startswith("https://100."):
@@ -1048,19 +1748,47 @@ def _safe_filename(filename):
     suffix = Path(filename).suffix.lower()
     if suffix not in ALLOWED_CHIME_SUFFIXES:
         return ""
-    return re.sub(r"[^A-Za-z0-9._ -]+", "_", filename)
+    stem = Path(filename).stem.strip(" .") or "chime"
+    stem = re.sub(r"[^A-Za-z0-9_ -]+", "_", stem)
+    stem = re.sub(r"[. ]+", " ", stem).strip() or "chime"
+    return f"{stem}{suffix}"
 
 
 def _sync_media_chimes():
     if not _media_chimes_available():
         return
     MEDIA_CHIMES_DIR.mkdir(parents=True, exist_ok=True)
-    for item in CHIMES_DIR.iterdir():
+    CHIMES_DIR.mkdir(parents=True, exist_ok=True)
+    _sync_chime_directory(MEDIA_CHIMES_DIR, CHIMES_DIR)
+    _sync_chime_directory(CHIMES_DIR, MEDIA_CHIMES_DIR)
+
+
+def _sync_chime_directory(source_dir, target_dir):
+    for item in source_dir.iterdir():
         if not item.is_file() or item.suffix.lower() not in ALLOWED_CHIME_SUFFIXES:
             continue
-        target = MEDIA_CHIMES_DIR / item.name
-        if not target.exists() or item.stat().st_mtime > target.stat().st_mtime or item.stat().st_size != target.stat().st_size:
+        safe_name = _safe_filename(item.name)
+        if not safe_name:
+            continue
+        target = target_dir / safe_name
+        if item.resolve() == target.resolve():
+            continue
+        if not target.exists() or item.stat().st_mtime_ns > target.stat().st_mtime_ns:
             shutil.copy2(item, target)
+
+
+def _available_chime_names():
+    names = set()
+    for directory in (CHIMES_DIR, MEDIA_CHIMES_DIR):
+        try:
+            for item in directory.iterdir():
+                if item.is_file() and item.suffix.lower() in ALLOWED_CHIME_SUFFIXES:
+                    safe_name = _safe_filename(item.name)
+                    if safe_name:
+                        names.add(safe_name)
+        except OSError:
+            continue
+    return sorted(names)
 
 
 def _media_chimes_available():
@@ -1103,6 +1831,12 @@ def _public_attributes(attributes):
         "percentage",
         "preset_mode",
         "preset_modes",
+        "source_state",
+        "source_entity",
+        "last_requested_mode",
+        "last_known_safe_mode",
+        "last_known_safe_temperature",
+        "last_requested_temperature",
     ]
     return {key: attributes.get(key) for key in keys if key in attributes}
 

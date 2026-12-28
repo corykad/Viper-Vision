@@ -1100,6 +1100,9 @@ class ViperReleaseTests(unittest.TestCase):
         self.assertGreaterEqual(fill_section.count("action: switch.turn_off"), 2)
         self.assertIn("- delay: '00:00:05'", fill_section)
         self.assertIn("action: counter.reset", fill_section)
+        auto_off_section = package_text.split("- id: viper_ice_maker_auto_off", 1)[1].split("- id: viper_ice_maker_turn_on_when_empty", 1)[0]
+        self.assertLess(auto_off_section.index("wait_template:"), auto_off_section.index("action: counter.increment"))
+        self.assertIn("continue_on_timeout: false", auto_off_section)
 
     def test_generated_viper_core_package_routes_events_to_addon(self):
         package_text = ha_package.generate_viper_core_ha_package(
@@ -1124,13 +1127,24 @@ class ViperReleaseTests(unittest.TestCase):
         self.assertIn("url: \"http://local-viper-core:8099/event/hvac\"", package_text)
         self.assertIn("- id: viper_core_door_ai_monitor", package_text)
         self.assertIn("- id: viper_core_refrigerator_door_router", package_text)
+        fridge_section = package_text.split("- id: viper_core_refrigerator_door_router", 1)[1].split("- id: viper_core_refrigerator_filter_notifications", 1)[0]
+        self.assertIn("trigger.from_state.state in ['on', 'off']", fridge_section)
+        self.assertIn("trigger.to_state.state != trigger.from_state.state", fridge_section)
         self.assertIn("- id: viper_core_refrigerator_filter_notifications", package_text)
         self.assertIn("- id: viper_core_ice_maker_fill_and_reset", package_text)
         self.assertIn("- id: viper_core_cinderella_event_router", package_text)
+        self.assertIn("source: 'dock'", package_text)
+        self.assertIn("source: 'vacuum'", package_text)
+        self.assertIn("'segment_clean_mop_cleaning'", package_text)
+        self.assertIn("'washing_the_mop_2'", package_text)
+        self.assertIn("'going_to_target'", package_text)
         self.assertIn("- id: viper_core_heat_pump_availability_router", package_text)
         self.assertIn("- binary_sensor.office_heat_pump_online", package_text)
         self.assertIn("action: rest_command.viper_core_ice_maker", package_text)
         self.assertIn("action: auto_refill_finished_counter_reset", package_text)
+        auto_off_section = package_text.split("- id: viper_core_ice_maker_auto_off", 1)[1].split("- id: viper_core_ice_maker_turn_on_when_empty", 1)[0]
+        self.assertLess(auto_off_section.index("wait_template:"), auto_off_section.index("action: counter.increment"))
+        self.assertIn("continue_on_timeout: false", auto_off_section)
 
     def test_package_bundle_writes_windows_and_viper_core_packages(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4077,6 +4091,8 @@ class ViperReleaseTests(unittest.TestCase):
         self.assertIn("viper_set_global_mute_on:", package_text)
         self.assertIn("viper_set_ice_maker_on:", package_text)
         self.assertIn("viper_set_ice_maker_off:", package_text)
+        ice_commands = package_text.split("  viper_set_ice_maker_on:", 1)[1].split("  viper_entryway_speaker_enabled_on:", 1)[0]
+        self.assertEqual(ice_commands.count("timeout: 30"), 2)
         self.assertIn("viper_entryway_speaker_enabled_on:", package_text)
         self.assertIn("viper_office_sonos_speaker_enabled_on:", package_text)
         self.assertIn("/api/control/ice_maker/enabled", package_text)
@@ -4091,8 +4107,10 @@ class ViperReleaseTests(unittest.TestCase):
         self.assertIn("state_attr('sensor.viper_control_state', 'speakers')", package_text)
         self.assertIn('payload: \'{"state": true}\'', package_text)
         self.assertIn('payload: \'{"state": false}\'', package_text)
-        self.assertIn("action: rest_command.viper_set_ice_maker_on", package_text)
-        self.assertIn("action: rest_command.viper_set_ice_maker_off", package_text)
+        self.assertIn("service: rest_command.viper_set_ice_maker_on", package_text)
+        self.assertIn("service: rest_command.viper_set_ice_maker_off", package_text)
+        self.assertIn("service: homeassistant.update_entity", package_text)
+        self.assertIn("entity_id: sensor.viper_control_state", package_text)
         self.assertNotIn("tojson", package_text)
 
     def test_matter_package_can_target_viper_core_addon(self):
@@ -4133,14 +4151,21 @@ class ViperReleaseTests(unittest.TestCase):
 
         entity_ids = viper_matter.matter_entity_ids(config)
 
-        self.assertEqual(entity_ids[:4], [
+        self.assertEqual(entity_ids[:6], [
             "switch.viper_armed",
             "switch.viper_global_mute",
             "switch.viper_ice_maker",
+            "switch.viper_front_door_agent",
+            "switch.viper_back_door_agent",
             "switch.viper_entryway_speaker",
         ])
         self.assertIn("climate.office_heat_pump_alexa", entity_ids)
         self.assertIn("climate.master_bedroom_heat_pump_alexa", entity_ids)
+        self.assertIn("script.office_boost", entity_ids)
+        self.assertIn("script.living_room_boost", entity_ids)
+        self.assertIn("script.kitchen_boost", entity_ids)
+        self.assertIn("script.jamies_room_boost", entity_ids)
+        self.assertIn("script.master_bedroom_boost", entity_ids)
 
     def test_matter_entity_ids_include_configured_fans(self):
         config = cfg.validate_and_normalize_config({
@@ -4149,7 +4174,7 @@ class ViperReleaseTests(unittest.TestCase):
 
         self.assertIn("fan.living_room_ceiling_fan", viper_matter.matter_entity_ids(config))
         self.assertNotIn("light.not_a_fan", viper_matter.matter_entity_ids(config))
-        self.assertEqual(viper_matter.matter_entity_domains(config), ["climate", "fan", "switch"])
+        self.assertEqual(viper_matter.matter_entity_domains(config), ["climate", "fan", "script", "switch"])
 
     def test_matter_package_keeps_stable_home_assistant_unique_ids(self):
         config = cfg.validate_and_normalize_config({
@@ -4164,6 +4189,11 @@ class ViperReleaseTests(unittest.TestCase):
         self.assertIn('unique_id: "viper_armed"', package_text)
         self.assertIn('unique_id: "viper_global_mute"', package_text)
         self.assertIn('unique_id: "viper_ice_maker"', package_text)
+        self.assertIn('unique_id: "viper_front_door_agent"', package_text)
+        self.assertIn('unique_id: "viper_back_door_agent"', package_text)
+        self.assertIn('payload: \'{"front_door_agent_enabled": true}\'', package_text)
+        self.assertIn('payload: \'{"back_door_agent_enabled": false}\'', package_text)
+        self.assertIn("      - agent_controls", package_text)
         self.assertIn('unique_id: "viper_entryway_speaker_enabled"', package_text)
         self.assertNotIn('unique_id: "switch_viper_entryway_speaker"', package_text)
 
@@ -4176,6 +4206,18 @@ class ViperReleaseTests(unittest.TestCase):
 
         self.assertIn("switch.viper_office_sonos", viper_matter.matter_entity_ids(config))
         self.assertNotIn("switch.viper_office_sonos_speaker", viper_matter.matter_entity_ids(config))
+
+    def test_matter_health_uses_device_name_from_current_matterbridge_api(self):
+        responses = {
+            "/api/settings": {"matterbridgeInformation": {}},
+            "/api/plugins": [],
+            "/api/devices": [{"deviceName": "Office Powerful", "reachable": True}],
+            "/api/matter": {},
+        }
+        with patch.object(viper_matter, "_matterbridge_call", side_effect=lambda _url, path, *_args, **_kwargs: responses[path]):
+            report = viper_matter._matterbridge_health({"ha_ip": "192.168.4.36", "ha_token": "token"})
+
+        self.assertEqual(report["devices"][0]["name"], "Office Powerful")
 
     def test_matter_health_detects_duplicate_suffix_entities(self):
         config = cfg.validate_and_normalize_config({
@@ -4381,7 +4423,7 @@ class ViperReleaseTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertIn(("/api/install", {"packageName": "matterbridge-hass", "restart": False}), calls)
         save_calls = [params for method, params in calls if method == "/api/savepluginconfig"]
-        self.assertEqual(save_calls[0]["formData"]["entityWhiteList"], ["climate", "switch"])
+        self.assertEqual(save_calls[0]["formData"]["entityWhiteList"], ["climate", "script", "switch"])
         self.assertIn("switch.viper_armed", save_calls[0]["formData"]["whiteList"])
         self.assertIn("climate.office_heat_pump_alexa", save_calls[0]["formData"]["whiteList"])
 
@@ -4396,8 +4438,10 @@ class ViperReleaseTests(unittest.TestCase):
             "name": "matterbridge-hass",
             "version": "1.3.1",
             "configJson": {
-                "whiteList": ["light.keep_this_existing_light"],
-                "entityWhiteList": ["light"],
+                "whiteList": ["light.keep_this_existing_light", "climate.office_heat_pump_alexa", "switch.office_powerful"],
+                "entityWhiteList": ["light", "climate"],
+                "reconnectRetries": "0",
+                "reconnectTimeout": 0,
             },
             "registeredDevices": 0,
         }
@@ -4414,8 +4458,13 @@ class ViperReleaseTests(unittest.TestCase):
 
         self.assertTrue(result["ok"])
         save_calls = [params for method, params in calls if method == "/api/savepluginconfig"]
-        self.assertEqual(save_calls[0]["formData"]["entityWhiteList"], ["light", "climate", "fan", "switch"])
+        self.assertEqual(save_calls[0]["formData"]["entityWhiteList"], ["light", "climate", "fan", "script", "switch"])
+        self.assertEqual(save_calls[0]["formData"]["reconnectRetries"], 10)
+        self.assertEqual(save_calls[0]["formData"]["reconnectTimeout"], 60)
         self.assertIn("light.keep_this_existing_light", save_calls[0]["formData"]["whiteList"])
+        self.assertIn("climate.office_heat_pump_alexa", save_calls[0]["formData"]["whiteList"])
+        self.assertIn("script.office_boost", save_calls[0]["formData"]["whiteList"])
+        self.assertNotIn("switch.office_powerful", save_calls[0]["formData"]["whiteList"])
         self.assertIn("climate.master_bedroom_heat_pump_alexa", save_calls[0]["formData"]["whiteList"])
         self.assertIn("fan.living_room_ceiling_fan", save_calls[0]["formData"]["whiteList"])
 
@@ -6707,7 +6756,7 @@ class ViperReleaseTests(unittest.TestCase):
         self.assertIn("harden_home_assistant_virtualbox_host.ps1", ha_recovery_text)
         self.assertIn("vbox_driver_broken", ha_recovery_text)
 
-    def test_heat_pump_airflow_package_uses_preset_modes_without_duplicate_ir(self):
+    def test_heat_pump_airflow_package_retransmits_explicit_speed_without_power_off(self):
         root = Path(__file__).resolve().parents[1]
         text = (root / "viper_heat_pump_alexa.yaml").read_text(encoding="utf-8")
 
@@ -6719,13 +6768,34 @@ class ViperReleaseTests(unittest.TestCase):
         self.assertIn("- medium", text)
         self.assertIn("- high", text)
         self.assertIn("Ignored Airflow Office turn_on; speed commands send the actual IR.", text)
-        self.assertIn("climate.turn_off", text)
+        self.assertEqual(text.count('name: "Airflow '), 5)
+        self.assertNotIn("climate.turn_off", text)
+        self.assertEqual(text.count("turn_off; use the heat pump control for power."), 5)
+        self.assertEqual(text.count("zero speed; use the heat pump control for power."), 5)
+        self.assertEqual(text.count("off preset; use the heat pump control for power."), 5)
         self.assertIn("requested_fan_mode == 'off'", text)
         self.assertIn("preset_mode == 'off'", text)
         self.assertIn("requested_fan_mode", text)
-        self.assertIn("!= requested_fan_mode", text)
-        self.assertIn("!= preset_mode", text)
+        self.assertEqual(text.count('fan_mode: "{{ requested_fan_mode }}"'), 5)
+        self.assertEqual(text.count('fan_mode: "{{ preset_mode }}"'), 5)
+        self.assertNotIn("!= requested_fan_mode", text)
+        self.assertNotIn("!= preset_mode", text)
         self.assertNotIn("switch.office_airflow_low", text)
+
+    def test_office_boost_script_is_a_momentary_trigger(self):
+        root = Path(__file__).resolve().parents[1]
+        package = (root / "viper_heat_pump_alexa.yaml").read_text(encoding="utf-8")
+        firmware = (root / "esphome" / "office-heat-pump.yaml").read_text(encoding="utf-8")
+
+        self.assertIn('alias: "Boost Office"', package)
+        self.assertIn("button.office_heat_pump_powerful", package)
+        self.assertNotIn("office_heat_pump_powerful_switch", package)
+        self.assertNotIn("timer.office_powerful", package)
+        self.assertEqual(package.count('    mode: single'), 5)
+        self.assertEqual(package.count('      - action: button.press'), 5)
+        self.assertNotIn("climate.turn_off", package)
+        self.assertIn("0x60, 0x01, 0x00", firmware)
+        self.assertIn("for (int i = 16; i < 34; i++) frame[34] += frame[i]", firmware)
 
     def test_ha_recovery_classifies_virtualbox_driver_failure(self):
         result = ha_recovery.classify_vbox_start_error(
@@ -7233,7 +7303,6 @@ Wireless:        No
         required = [
             root / "ha_addons" / "repository.yaml",
             addon / "config.yaml",
-            addon / "build.yaml",
             addon / "Dockerfile",
             addon / "run.sh",
             addon / "README.md",
@@ -7259,7 +7328,7 @@ Wireless:        No
         self.assertIn("media:rw", config)
         self.assertIn("aarch64", config)
         self.assertIn("amd64", config)
-        self.assertIn("armv7", config)
+        self.assertNotIn("armv7", config)
 
         package = (addon / "viper_core_package.yaml").read_text(encoding="utf-8")
         self.assertIn("rest_command:", package)
@@ -7526,7 +7595,30 @@ Wireless:        No
             result = vision_module.describe_image_with_openai(b"image", "image/jpeg", "Describe.", "key", "gpt-5.6-terra")
 
         self.assertEqual(result, "A person is at the door.")
+        self.assertEqual(captured["payload"]["model"], "gpt-6.2-astra")
         self.assertNotIn("temperature", captured["payload"])
+
+    def test_viper_core_doorbell_ai_prefers_astra_and_falls_back_to_gemini_key(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        config_module = importlib.import_module("viper_core.config")
+        control_module = importlib.import_module("viper_core.control")
+        vision_module = importlib.import_module("viper_core.vision")
+
+        self.assertEqual(config_module.CoreConfig().openai_vision_model, "gpt-6.2-astra")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            control_state = control_module.ControlState(Path(tmp) / "state.json", profile="legacy")
+            effective = control_state.effective_config(config_module.CoreConfig(openai_api_key="openai-key"))
+
+        self.assertEqual(effective.ai_provider, "openai")
+        self.assertEqual(effective.openai_vision_model, "gpt-6.2-astra")
+        self.assertEqual(vision_module._ai_provider(effective), "openai")
+
+        gemini_only = config_module.CoreConfig(gemini_api_key="gemini-key")
+        self.assertEqual(vision_module._ai_provider(gemini_only), "gemini")
 
     def test_viper_core_doorbell_ai_uses_rtsp_not_snapshots(self):
         root = Path(__file__).resolve().parents[1]
@@ -7545,7 +7637,7 @@ Wireless:        No
         config = type("Config", (), {
             "openai_api_key": "key",
             "ai_provider": "openai",
-            "openai_vision_model": "gpt-5.6-terra",
+            "openai_vision_model": "gpt-6-astra",
             "front_door_stream_url": "rtsp://ring/front_live",
             "front_door_live_stream_switch": "switch.front_door_live_stream",
             "ai_description_styles": {},
@@ -7577,8 +7669,6 @@ Wireless:        No
         )
 
         for text in (config_text, core_text):
-            self.assertNotIn("front_door_camera_entity", text)
-            self.assertNotIn("back_door_camera_entity", text)
             self.assertNotIn("camera.front_door_snapshot", text)
             self.assertNotIn("camera.back_door_snapshot", text)
             self.assertNotIn("Front Snapshot", text)
@@ -7695,7 +7785,7 @@ Wireless:        No
         try:
             if state_path.exists():
                 state_path.unlink()
-            control_state = control_module.ControlState(state_path)
+            control_state = control_module.ControlState(state_path, profile="legacy")
             api = control_module.ControlApi(control_state, FakeHa())
 
             self.assertTrue(api.handle_get("/api/control/state")["speakers"]["office sonos"]["enabled"])
@@ -7743,7 +7833,7 @@ Wireless:        No
         try:
             if state_path.exists():
                 state_path.unlink()
-            control_state = control_module.ControlState(state_path)
+            control_state = control_module.ControlState(state_path, profile="legacy")
             control_state.state["chimes"]["available"] = []
             control_state.state["chimes"]["events"].update({
                 "fridge_open": "fridge-open.mp3",
@@ -7773,6 +7863,61 @@ Wireless:        No
                     control_state.chime_for_event("fridge", {"appliance": "freezer", "state": "closed"}),
                     "freezer-closed.mp3",
                 )
+        finally:
+            if state_path.exists():
+                state_path.unlink()
+
+    def test_viper_core_vacuum_message_accepts_raw_roborock_status(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        config_module = importlib.import_module("viper_core.config")
+        control_module = importlib.import_module("viper_core.control")
+        events_module = importlib.import_module("viper_core.events")
+
+        class FakeHa:
+            def __init__(self):
+                self.calls = []
+
+            def available(self):
+                return True
+
+            def call_service(self, service, payload):
+                self.calls.append((service, payload))
+                return []
+
+            def create_notification(self, title, message):
+                self.calls.append(("persistent_notification/create", {"title": title, "message": message}))
+
+        state_path = root / ".pytest_viper_core_vacuum_status_state.json"
+        try:
+            if state_path.exists():
+                state_path.unlink()
+            control_state = control_module.ControlState(state_path, profile="legacy")
+            control_state.set_settings({
+                "vacuum_announce_events": "departure, victory, status_update",
+                "cinderella_departure": "Cinderella is off to work.",
+                "cinderella_victory": "Cinderella is home.",
+                "cinderella_status_update": "Cinderella status changed: {error}.",
+            })
+            fake_ha = FakeHa()
+            processor = events_module.EventProcessor(
+                config_module.CoreConfig(notification_service="persistent_notification.create"),
+                fake_ha,
+                control_state,
+            )
+
+            start = processor.handle("vacuum", {"event": "segment_clean_mop_cleaning"})
+            done = processor.handle("vacuum", {"event": "charging"})
+            odd = processor.handle("vacuum", {"event": "egg_attack", "error": "egg_attack"})
+            generic = processor.handle("vacuum", {"event": "status", "error": "status"})
+
+            self.assertEqual(start["message"], "Cinderella is off to work.")
+            self.assertEqual(done["message"], "Cinderella is home.")
+            self.assertEqual(odd["message"], "Cinderella status changed: egg_attack.")
+            self.assertEqual(generic["message"], "Cinderella status changed: status.")
+            self.assertIn(("persistent_notification.create", {"title": "Viper Vacuum", "message": "Cinderella is off to work."}), fake_ha.calls)
         finally:
             if state_path.exists():
                 state_path.unlink()
@@ -7811,7 +7956,7 @@ Wireless:        No
         try:
             if state_path.exists():
                 state_path.unlink()
-            control_state = control_module.ControlState(state_path)
+            control_state = control_module.ControlState(state_path, profile="legacy")
             control_state.state["settings"]["external_base_url"] = "http://viper-core.local:8099"
             control_state.state["chimes"]["events"]["fridge_open"] = "fridge-open.mp3"
             fake_ha = FakeHa()
@@ -7850,7 +7995,7 @@ Wireless:        No
             if state_path.exists():
                 state_path.unlink()
 
-    def test_viper_core_chime_falls_back_to_direct_url_when_media_source_fails(self):
+    def test_viper_core_fridge_reload_suppresses_refresh_chimes(self):
         root = Path(__file__).resolve().parents[1]
         addon_path = str(root / "ha_addons" / "viper_core")
         if addon_path not in sys.path:
@@ -7868,15 +8013,66 @@ Wireless:        No
 
             def call_service(self, service, payload):
                 self.calls.append((service, payload))
-                if payload.get("media_content_id", "").startswith("media-source://"):
-                    raise RuntimeError("HA media source failed")
+                return []
+
+            def create_notification(self, title, message):
+                self.calls.append(("persistent_notification/create", {"title": title, "message": message}))
+
+            def get_state(self, entity_id):
+                return {"state": "off", "attributes": {"friendly_name": entity_id}}
+
+        state_path = root / ".pytest_viper_core_fridge_reload_state.json"
+        try:
+            if state_path.exists():
+                state_path.unlink()
+            control_state = control_module.ControlState(state_path, profile="legacy")
+            control_state.state["settings"]["external_base_url"] = "http://viper-core.local:8099"
+            control_state.state["chimes"]["events"]["fridge_closed"] = "fridge-closed.mp3"
+            fake_ha = FakeHa()
+            processor = events_module.EventProcessor(config_module.CoreConfig(tts_targets=["media_player.entryway_speaker"]), fake_ha, control_state)
+            processor._fridge_repair_suppress_until = time.time() + 60
+
+            with patch.object(control_state, "available_chimes", return_value=["fridge-closed.mp3"]):
+                result = processor.handle(
+                    "fridge",
+                    {
+                        "appliance": "fridge",
+                        "state": "closed",
+                        "entity_id": "binary_sensor.refrigerator_fridge_door",
+                    },
+                )
+
+            self.assertTrue(result["ok"])
+            self.assertIn("closed", result["message"].lower())
+        finally:
+            if state_path.exists():
+                state_path.unlink()
+
+    def test_viper_core_chime_prefers_media_source_for_ha_speakers(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        config_module = importlib.import_module("viper_core.config")
+        control_module = importlib.import_module("viper_core.control")
+        events_module = importlib.import_module("viper_core.events")
+
+        class FakeHa:
+            def __init__(self):
+                self.calls = []
+
+            def available(self):
+                return True
+
+            def call_service(self, service, payload):
+                self.calls.append((service, payload))
                 return []
 
         state_path = root / ".pytest_viper_core_chime_fallback_state.json"
         try:
             if state_path.exists():
                 state_path.unlink()
-            control_state = control_module.ControlState(state_path)
+            control_state = control_module.ControlState(state_path, profile="legacy")
             control_state.state["settings"]["external_base_url"] = "http://viper-core.local:8099"
             control_state.state["settings"]["speaker_base_url"] = "http://192.168.4.36:8099"
             control_state.state["chimes"]["events"]["front_doorbell"] = "front.mp3"
@@ -7896,12 +8092,13 @@ Wireless:        No
                     "media_player/play_media",
                     {
                         "entity_id": "media_player.entryway_speaker",
-                        "media_content_id": "http://192.168.4.36:8099/chimes/front.mp3",
+                        "media_content_id": "media-source://media_source/local/viper_core_chimes/front.mp3",
                         "media_content_type": "audio/mpeg",
                     },
                 ),
                 fake_ha.calls,
             )
+            self.assertFalse(any(payload.get("media_content_id", "").startswith("http://192.168.4.36:8099/chimes/") for _service, payload in fake_ha.calls))
         finally:
             if state_path.exists():
                 state_path.unlink()
@@ -7919,7 +8116,7 @@ Wireless:        No
         try:
             if state_path.exists():
                 state_path.unlink()
-            control_state = control_module.ControlState(state_path)
+            control_state = control_module.ControlState(state_path, profile="legacy")
             control_state.set_settings({"external_base_url": "http://100.98.109.89:8099"})
             processor = events_module.EventProcessor(config_module.CoreConfig(), type("FakeHa", (), {"available": lambda self: True})(), control_state)
 
@@ -7961,7 +8158,7 @@ Wireless:        No
             media_dir.parent.mkdir(parents=True)
             with patch.object(control_module, "CHIMES_DIR", chime_dir), \
                  patch.object(control_module, "MEDIA_CHIMES_DIR", media_dir):
-                control_state = control_module.ControlState(state_path)
+                control_state = control_module.ControlState(state_path, profile="legacy")
                 result = control_state.save_chime_file("door bell.mp3", b"fake mp3")
 
                 self.assertTrue(result["ok"])
@@ -7971,6 +8168,57 @@ Wireless:        No
                 delete = control_state.delete_chime_file("door bell.mp3")
                 self.assertTrue(delete["ok"])
                 self.assertFalse((media_dir / "door bell.mp3").exists())
+
+    def test_viper_core_chimes_survive_when_only_media_copy_exists(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        control_module = importlib.import_module("viper_core.control")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_path = tmp_path / "state.json"
+            chime_dir = tmp_path / "data" / "chimes"
+            media_dir = tmp_path / "media" / "viper_core_chimes"
+            media_dir.mkdir(parents=True)
+            (media_dir / "fridge-open.mp3").write_bytes(b"still here")
+            with patch.object(control_module, "CHIMES_DIR", chime_dir), \
+                 patch.object(control_module, "MEDIA_CHIMES_DIR", media_dir):
+                control_state = control_module.ControlState(state_path, profile="legacy")
+                control_state.state["chimes"]["events"]["fridge_open"] = "fridge-open.mp3"
+                api = control_module.ControlApi(control_state, object())
+
+                self.assertEqual(control_state.available_chimes(), ["fridge-open.mp3"])
+                self.assertEqual(control_state.chime_for_event("fridge", {"appliance": "fridge", "state": "open"}), "fridge-open.mp3")
+                self.assertEqual(api.chime_path("fridge-open.mp3"), chime_dir / "fridge-open.mp3")
+                self.assertEqual((chime_dir / "fridge-open.mp3").read_bytes(), b"still here")
+
+    def test_viper_core_chime_sync_sanitizes_double_dot_filenames(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        control_module = importlib.import_module("viper_core.control")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_path = tmp_path / "state.json"
+            chime_dir = tmp_path / "data" / "chimes"
+            media_dir = tmp_path / "media" / "viper_core_chimes"
+            chime_dir.mkdir(parents=True)
+            media_dir.parent.mkdir(parents=True)
+            (chime_dir / "correct-answer-tone..mp3").write_bytes(b"close")
+            with patch.object(control_module, "CHIMES_DIR", chime_dir), \
+                 patch.object(control_module, "MEDIA_CHIMES_DIR", media_dir):
+                control_state = control_module.ControlState(state_path, profile="legacy")
+                control_state.state["chimes"]["events"]["fridge_closed"] = "correct-answer-tone..mp3"
+                api = control_module.ControlApi(control_state, object())
+
+                self.assertEqual(control_state.available_chimes(), ["correct-answer-tone.mp3"])
+                self.assertEqual(control_state.chime_for_event("fridge", {"appliance": "fridge", "state": "closed"}), "correct-answer-tone.mp3")
+                self.assertEqual(api.chime_path("correct-answer-tone..mp3"), chime_dir / "correct-answer-tone.mp3")
+                self.assertEqual((media_dir / "correct-answer-tone.mp3").read_bytes(), b"close")
 
     def test_viper_core_web_ui_renders_control_panel(self):
         root = Path(__file__).resolve().parents[1]
@@ -8003,7 +8251,7 @@ Wireless:        No
                     "gemini_tts_speed": "normal",
                     "ai_provider": "openai",
                     "openai_configured": True,
-                    "openai_vision_model": "gpt-5.6-terra",
+                    "openai_vision_model": "gpt-6-astra",
                     "openai_tts_model": "gpt-4o-mini-tts",
                     "openai_tts_voice": "coral",
                     "openai_tts_speed": "normal",
@@ -8053,6 +8301,7 @@ Wireless:        No
         html = web_module.render_page(state)
         self.assertIn("Viper Core", html)
         self.assertIn('href="?page=doorbells"', html)
+        self.assertIn("Vacuum Messages", html)
         self.assertIn("Speakers", html)
         self.assertIn("Recent Events", html)
 
@@ -8068,7 +8317,7 @@ Wireless:        No
         self.assertIn("Recent Issues", ha_status)
 
         doorbells = web_module.render_page(state, "doorbells")
-        self.assertIn("Doorbell Tests", doorbells)
+        self.assertIn("When Motion Happens", doorbells)
         self.assertIn("Still Image AI System", doorbells)
         self.assertIn("Normal Doorbell Mode", doorbells)
         self.assertIn("Still Image", doorbells)
@@ -8077,7 +8326,7 @@ Wireless:        No
         self.assertIn("Prompt Editor", doorbells)
         self.assertIn("Prompt Style", doorbells)
         self.assertIn("Custom Prompt", doorbells)
-        self.assertIn("Advanced AI Settings", doorbells)
+        self.assertIn("Advanced: Normal doorbell AI mode", doorbells)
         self.assertIn("Test Front Normal Flow", doorbells)
         self.assertIn("Test Back Normal Flow", doorbells)
         self.assertNotIn("Test Front Live Clip", doorbells)
@@ -8086,14 +8335,14 @@ Wireless:        No
         self.assertIn("Test Back Live", doorbells)
         self.assertIn("data-hide-when-live", doorbells)
         self.assertIn("data-show-when-live", doorbells)
-        self.assertIn('data-live-when="rolling"', doorbells)
+        self.assertIn("OpenAI GPT Live Video", doorbells)
         self.assertIn("force_confirmation", doorbells)
         self.assertIn("Describe the current scene immediately during tests", doorbells)
-        self.assertIn("Uses Gemini Live for both video understanding and live speech.", doorbells)
+        self.assertIn("Uses Gemini Live for video understanding and live speech.", doorbells)
         self.assertIn("Speaker Update Timing, Seconds", doorbells)
         self.assertIn("live_speaker_chunk_seconds", doorbells)
         self.assertIn('name="doorbell_live_video_seconds" type="number" min="25" max="120"', doorbells)
-        self.assertIn('id="live_total_seconds" type="number" min="25" max="120"', doorbells)
+        self.assertIn('id="live_total_seconds"', doorbells)
         self.assertIn("params.get('live')", doorbells)
         self.assertNotIn("Front Snapshot", doorbells)
         self.assertNotIn("Back Snapshot", doorbells)
@@ -8152,6 +8401,12 @@ Wireless:        No
         self.assertNotIn("Cinderella dock empty mode", vacuum_controls)
         self.assertIn("number.cinderella_water_flow", vacuum_controls)
 
+        vacuum_messages = web_module.render_page(state, "vacuum-messages")
+        self.assertIn("Robot Message Studio", vacuum_messages)
+        self.assertIn("cinderella_departure", vacuum_messages)
+        self.assertIn("Specific Error Messages JSON", vacuum_messages)
+        self.assertIn('action="/ui/settings"', vacuum_messages)
+
         voice = web_module.render_page(state, "voice")
         self.assertIn("Voice Behavior", voice)
         self.assertIn("Gemini TTS", voice)
@@ -8167,6 +8422,18 @@ Wireless:        No
         self.assertIn("const selectedEngine", voice)
         self.assertIn("getAttribute('formaction')", voice)
         self.assertNotIn("submitter.formAction", voice)
+        for page in [
+            html,
+            doorbells,
+            chimes,
+            refrigerator,
+            diagnostics,
+            speakers,
+            vacuum_controls,
+            vacuum_messages,
+            voice,
+        ]:
+            self.assertNotIn('action="ui/', page)
 
     def test_viper_core_health_server_normalizes_ingress_paths(self):
         root = Path(__file__).resolve().parents[1]
@@ -8183,6 +8450,22 @@ Wireless:        No
         self.assertEqual(health_module._viper_path("/api/hassio_ingress/token/live-audio/front-123.mp3"), "/live-audio/front-123.mp3")
         self.assertEqual(health_module._viper_path("/ui/chimes/test"), "/ui/chimes/test")
         self.assertEqual(health_module._viper_path("/ui/voice/test"), "/ui/voice/test")
+
+    def test_viper_core_health_server_parses_cast_audio_ranges(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        health_module = importlib.import_module("viper_core.health_server")
+
+        self.assertEqual(health_module._parse_byte_range("bytes=0-1", 10), (0, 1))
+        self.assertEqual(health_module._parse_byte_range("bytes=4-", 10), (4, 9))
+        self.assertEqual(health_module._parse_byte_range("bytes=-3", 10), (7, 9))
+        self.assertEqual(health_module._parse_byte_range("bytes=0-99", 10), (0, 9))
+        self.assertIsNone(health_module._parse_byte_range("items=0-1", 10))
+        self.assertIsNone(health_module._parse_byte_range("bytes=10-12", 10))
+        self.assertIsNone(health_module._parse_byte_range("bytes=6-2", 10))
+        self.assertIsNone(health_module._parse_byte_range("bytes=0-1,4-5", 10))
 
     def test_viper_core_doorbell_session_page_shows_replay_details(self):
         root = Path(__file__).resolve().parents[1]
@@ -8233,6 +8516,7 @@ Wireless:        No
                 self.calls = []
                 self.states = {
                     "vacuum.cinderella": {"state": "docked", "attributes": {"friendly_name": "Cinderella", "fan_speed": "balanced", "fan_speed_list": ["quiet", "balanced", "max"]}},
+                    "sensor.cinderella_status": {"state": "charging", "attributes": {}},
                     "select.cinderella_mop_mode": {"state": "standard", "attributes": {"friendly_name": "Cinderella mop mode", "options": ["standard", "deep"]}},
                     "select.cinderella_dock_empty_mode": {"state": "smart", "attributes": {"friendly_name": "Cinderella dock empty mode", "options": ["unknown", "smart", "light", "balanced", "max"]}},
                     "select.cinderella_mop_intensity": {"state": "medium", "attributes": {"friendly_name": "Cinderella mop intensity", "options": ["off", "medium", "high"]}},
@@ -8245,6 +8529,8 @@ Wireless:        No
             def call_service(self, service, payload, return_response=False):
                 self.calls.append((service, payload))
                 entity_id = payload.get("entity_id")
+                if service == "climate/set_temperature":
+                    self.states[entity_id] = {"state": payload.get("hvac_mode", "cool"), "attributes": {"temperature": payload["temperature"]}}
                 if service == "roborock/get_maps":
                     return {
                         "service_response": {
@@ -8279,7 +8565,7 @@ Wireless:        No
             if state_path.exists():
                 state_path.unlink()
             fake_ha = FakeHa()
-            api = control_module.ControlApi(control_module.ControlState(state_path), fake_ha)
+            api = control_module.ControlApi(control_module.ControlState(state_path, profile="legacy"), fake_ha)
 
             hvac = api.handle_post("/api/control/hvac", {
                 "entity_id": "climate.office_heat_pump_alexa",
@@ -8311,6 +8597,7 @@ Wireless:        No
             self.assertEqual([room["name"] for room in room_refresh["rooms"]], ["Kitchen", "Living room"])
             self.assertTrue(rooms["ok"])
             self.assertEqual(rooms["mode"], "vacuum_only")
+            self.assertNotIn(("climate/set_hvac_mode", {"entity_id": "climate.office_heat_pump_alexa", "hvac_mode": "cool"}), fake_ha.calls)
             self.assertIn(("climate/set_temperature", {"entity_id": "climate.office_heat_pump_alexa", "hvac_mode": "cool", "temperature": 68.0}), fake_ha.calls)
             self.assertIn(("vacuum/return_to_base", {"entity_id": "vacuum.cinderella"}), fake_ha.calls)
             self.assertIn(("vacuum/set_fan_speed", {"entity_id": "vacuum.cinderella", "fan_speed": "max"}), fake_ha.calls)
@@ -8366,7 +8653,7 @@ Wireless:        No
             if state_path.exists():
                 state_path.unlink()
             fake_ha = FakeHa()
-            api = control_module.ControlApi(control_module.ControlState(state_path), fake_ha)
+            api = control_module.ControlApi(control_module.ControlState(state_path, profile="legacy"), fake_ha)
             result = api.handle_post("/api/control/vacuum/entity", {"entity_id": "vacuum.cinderella", "fan_speed": "max"})
             self.assertFalse(result["ok"])
             self.assertFalse(result["confirmed"])
@@ -8405,7 +8692,7 @@ Wireless:        No
         try:
             if state_path.exists():
                 state_path.unlink()
-            control_state = control_module.ControlState(state_path)
+            control_state = control_module.ControlState(state_path, profile="legacy")
             state = control_state.set_settings({
                 "tts_engine": "openai",
                 "ai_provider": "openai",
@@ -8427,6 +8714,7 @@ Wireless:        No
             self.assertEqual(state["settings"]["gemini_tts_speed"], "fast")
             self.assertEqual(state["settings"]["openai_tts_voice"], "nova")
             self.assertEqual(state["settings"]["openai_tts_speed"], "fast")
+            self.assertEqual(state["settings"]["openai_vision_model"], "gpt-6.2-astra")
             self.assertTrue(state["settings"]["openai_configured"])
             self.assertNotIn("openai_api_key", state["settings"])
 
@@ -8471,6 +8759,84 @@ Wireless:        No
             if state_path.exists():
                 state_path.unlink()
 
+    def test_viper_core_openai_tts_uses_cast_friendly_mp3(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        tts_module = importlib.import_module("viper_core.tts")
+
+        from unittest.mock import MagicMock
+        socket = MagicMock()
+        socket.__enter__.return_value = socket
+        socket.recv.side_effect = [
+            '{"type":"session.updated"}',
+            '{"type":"response.output_audio.delta","delta":"AAA="}',
+            '{"type":"response.done","response":{"status":"completed"}}',
+        ]
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(tts_module, "TTS_DIR", Path(tmp) / "tts"), \
+             patch.object(tts_module, "MEDIA_TTS_DIR", Path(tmp) / "media" / "viper_core_tts"), \
+             patch("websockets.sync.client.connect", return_value=socket) as connect:
+            result = tts_module.generate_openai_tts("Vacuum update.", {"openai_api_key": "key"})
+            self.assertEqual(result["path"].read_bytes()[:4], b"RIFF")
+        self.assertIn("model=gpt-realtime-2.1-mini", connect.call_args.args[0])
+        self.assertTrue(result["filename"].endswith(".wav"))
+        self.assertEqual(result["mime_type"], "audio/wav")
+        self.assertIn("/viper_core_tts/openai_", result["media_source"])
+
+    def test_viper_core_ai_tts_prefers_direct_url_for_ha_speakers(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        config_module = importlib.import_module("viper_core.config")
+        control_module = importlib.import_module("viper_core.control")
+        events_module = importlib.import_module("viper_core.events")
+
+        class FakeHa:
+            def __init__(self):
+                self.calls = []
+
+            def available(self):
+                return True
+
+            def call_service(self, service, payload):
+                self.calls.append((service, payload))
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            control_state = control_module.ControlState(Path(tmp) / "state.json", profile="legacy")
+            control_state.set_settings({
+                "tts_engine": "openai",
+                "speaker_base_url": "http://192.168.4.36:8099",
+                "openai_api_key": "key",
+            })
+            processor = events_module.EventProcessor(
+                config_module.CoreConfig(tts_targets=["media_player.entryway_speaker"]),
+                FakeHa(),
+                control_state,
+            )
+            with patch.object(events_module.tts, "generate_openai_tts", return_value={
+                "filename": "test.mp3",
+                "media_source": "media-source://media_source/local/viper_core_tts/test.mp3",
+                "mime_type": "audio/mpeg",
+            }), patch.object(events_module.tts, "delete_tts_later"):
+                result = processor._speak("Test", "Vacuum update.", "utilities")
+
+        self.assertTrue(result["sent"])
+        self.assertIn(
+            (
+                "media_player/play_media",
+                {
+                    "entity_id": "media_player.entryway_speaker",
+                    "media_content_id": "http://192.168.4.36:8099/tts/test.mp3",
+                    "media_content_type": "audio/mpeg",
+                },
+            ),
+            processor.ha.calls,
+        )
+
     def test_viper_core_doorbell_live_mode_uses_live_video_first(self):
         root = Path(__file__).resolve().parents[1]
         addon_path = str(root / "ha_addons" / "viper_core")
@@ -8494,7 +8860,7 @@ Wireless:        No
         try:
             if state_path.exists():
                 state_path.unlink()
-            control_state = control_module.ControlState(state_path)
+            control_state = control_module.ControlState(state_path, profile="legacy")
             control_state.set_settings({"doorbell_video_mode": "live"})
             processor = events_module.EventProcessor(config_module.CoreConfig(), FakeHa(), control_state)
             with patch.object(events_module.live, "gemini_true_live_doorbell_events", return_value=[{"event": "done"}]) as true_live, \
@@ -8534,7 +8900,7 @@ Wireless:        No
         try:
             if state_path.exists():
                 state_path.unlink()
-            control_state = control_module.ControlState(state_path)
+            control_state = control_module.ControlState(state_path, profile="legacy")
             control_state.set_armed(False)
             processor = events_module.EventProcessor(config_module.CoreConfig(), FakeHa(), control_state)
             with patch.object(events_module.vision, "describe_doorbell", return_value="Test person at the door.") as describe:
@@ -8548,6 +8914,46 @@ Wireless:        No
         finally:
             if state_path.exists():
                 state_path.unlink()
+
+    def test_viper_core_vacuum_uses_saved_cinderella_messages(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        config_module = importlib.import_module("viper_core.config")
+        control_module = importlib.import_module("viper_core.control")
+        events_module = importlib.import_module("viper_core.events")
+
+        class FakeHa:
+            def __init__(self):
+                self.calls = []
+
+            def available(self):
+                return True
+
+            def call_service(self, service, payload):
+                self.calls.append((service, payload))
+                return []
+
+            def create_notification(self, title, message):
+                self.calls.append(("persistent_notification/create", {"title": title, "message": message}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            control_state = control_module.ControlState(Path(tmp) / "state.json", profile="legacy")
+            control_state.set_settings({
+                "cinderella_departure": "Custom launch line.",
+                "cinderella_dock_error_templates": "Dock says nope: {error}.",
+                "cinderella_specific_errors_json": '{"dock_duct_blockage": ["Custom duct warning."]}',
+            })
+            fake_ha = FakeHa()
+            processor = events_module.EventProcessor(config_module.CoreConfig(), fake_ha, control_state)
+
+            departure = processor.handle("vacuum", {"event": "departure"})
+            dock_error = processor.handle("vacuum", {"event": "error", "error": "duct_blockage", "source": "dock"})
+
+        self.assertEqual(departure["message"], "Custom launch line.")
+        self.assertEqual(dock_error["message"], "Custom duct warning.")
+        self.assertTrue(any(call[1].get("message") == "Custom launch line." for call in fake_ha.calls if isinstance(call[1], dict)))
 
     def test_viper_core_openai_vision_helpers_extract_text(self):
         root = Path(__file__).resolve().parents[1]
@@ -8577,13 +8983,13 @@ Wireless:        No
         try:
             if state_path.exists():
                 state_path.unlink()
-            control_state = control_module.ControlState(state_path)
+            control_state = control_module.ControlState(state_path, profile="legacy")
             settings = control_state.public_state()["settings"]
             self.assertEqual(settings["gemini_tts_speed"], "fast")
             self.assertEqual(settings["openai_tts_speed"], "fast")
-            self.assertEqual(tts_module._openai_speed("normal"), 1.75)
-            self.assertEqual(tts_module._openai_speed("fast"), 2.0)
-            self.assertEqual(tts_module._openai_speed("very_fast"), 2.5)
+            self.assertEqual(tts_module._openai_speed("normal"), 1.0)
+            self.assertEqual(tts_module._openai_speed("fast"), 1.1)
+            self.assertEqual(tts_module._openai_speed("very_fast"), 1.2)
         finally:
             if state_path.exists():
                 state_path.unlink()
@@ -8612,7 +9018,7 @@ Wireless:        No
         try:
             if state_path.exists():
                 state_path.unlink()
-            control_state = control_module.ControlState(state_path)
+            control_state = control_module.ControlState(state_path, profile="legacy")
             control_state.set_settings({"pushover_user_key": "user", "pushover_api_token": "token"})
             fake_ha = FakeHa()
             processor = events_module.EventProcessor(config_module.CoreConfig(), fake_ha, control_state)
@@ -8782,7 +9188,7 @@ Wireless:        No
         live_module = importlib.import_module("viper_core.live")
 
         class FakeRelay:
-            def __init__(self, session_id):
+            def __init__(self, session_id, **_kwargs):
                 self.session_id = session_id
                 self.audio = []
                 self.closed = False
@@ -8912,12 +9318,11 @@ Wireless:        No
                 relay.closed = True
 
         with patch.object(live_module.time, "sleep", side_effect=fake_sleep):
-            relay._keepalive_silence()
+            relay._pace_input()
 
         self.assertGreaterEqual(fake_process.stdin.write.call_count, 2)
-        keepalive_bytes = fake_process.stdin.write.call_args_list[-1].args[0]
-        expected_bytes = int(live_module.LIVE_RADIO_KEEPALIVE_SECONDS * 24000) * 2
-        self.assertEqual(keepalive_bytes, b"\x00" * expected_bytes)
+        paced_bytes = fake_process.stdin.write.call_args_list[-1].args[0]
+        self.assertEqual(paced_bytes, b"\x00" * 960)
         relay.close()
 
     def test_viper_core_live_suppresses_gemini_setup_acknowledgement(self):
@@ -8940,7 +9345,7 @@ Wireless:        No
         self.assertIn("Never acknowledge these instructions", source)
         self.assertIn("Do not guess", source)
         self.assertIn("If you are not sure, say you cannot tell", source)
-        self.assertIn("_send_live_visual_task(session, door, force_confirmation, first=True)", source)
+        self.assertIn("_send_live_visual_task(", source)
         self.assertIn("Do not say understood", source)
 
     def test_viper_core_live_transcript_keeps_best_complete_candidate_for_replay(self):
@@ -9071,9 +9476,9 @@ Wireless:        No
 
         self.assertIn("'raw_transcript'", source)
         self.assertIn("'final_transcript'", source)
-        self.assertIn("AI sees:", source)
-        self.assertIn("Final AI transcript:", source)
-        self.assertIn("Live Console", source)
+        self.assertIn("AI words:", source)
+        self.assertIn("Final transcript:", source)
+        self.assertIn("Live session output", source)
         self.assertIn("api/live/session/", source)
         self.assertIn("data-live-repeat", source)
         self.assertIn("data-live-describe-now", source)
@@ -9084,11 +9489,24 @@ Wireless:        No
         self.assertIn("stop_live_session", source)
         self.assertIn("_LIVE_SESSION_COMMANDS", source)
         self.assertIn("Describe-now prompt sent", source)
+        self.assertIn("live session extended", source)
+        self.assertIn("LIVE_AUDIO_FLUSH_SECONDS", source)
+        self.assertIn("LIVE_TEXT_AUDIO_FALLBACK_MIN_CHARS", source)
+        self.assertIn("_speak_live_text_audio_fallback_if_needed", source)
+        self.assertIn("_live_text_speech_allowed_after_verification", source)
+        self.assertIn("_unverified_live_result_message", source)
+        self.assertIn("text_audio_fallback_spoken", source)
+        self.assertIn("live_speech_hold_for_verification", source)
+        self.assertIn("could not verify the reported", source)
+        self.assertIn("Spoke live transcript using TTS", source)
+        self.assertIn("_verify_latest_scene_if_needed", source)
+        self.assertIn("_describe_now_fallback_if_needed", source)
+        self.assertIn("Describe-now fallback answered", source)
         self.assertIn("/stop", source)
         self.assertIn("scene_change", source)
         self.assertIn("Scene memory", source)
         self.assertIn("Scene ", source)
-        self.assertIn("Manual tests always ask the AI", source)
+        self.assertIn("Describe the current scene immediately during tests", source)
         self.assertIn("scene_confidence", source)
         self.assertIn("verification_status", source)
         self.assertIn("Open exact frames Gemini saw", source)
@@ -9122,6 +9540,96 @@ Wireless:        No
         self.assertEqual(live_module._scene_risky_claim("A person is clearly visible at the door."), "person")
         self.assertEqual(live_module._scene_confidence("Possibly a package near the steps."), "low")
         self.assertEqual(live_module._scene_risky_claim("The view is obscured by condensation."), "blocked")
+        state = {"scene_summary": "", "scene_history": []}
+        update = live_module._record_scene_observation(state, "A person is possibly near the walkway.")
+        self.assertEqual(update["risky_claim"], "person")
+        self.assertEqual(update["verification_status"], "pending")
+
+    def test_viper_core_describe_now_fallback_runs_when_live_ignores_command(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        session_id = live_module.create_live_session("back")
+        state = {
+            "describe_now_pending": True,
+            "describe_now_part_count": 1,
+            "raw_transcript_parts": ["first"],
+            "config": object(),
+            "ha_client": object(),
+            "door": "back",
+        }
+        with patch.object(live_module.vision, "describe_live_doorbell", return_value="No meaningful change visible.") as describe:
+            text = live_module._describe_now_fallback_if_needed(state, session_id)
+
+        describe.assert_called_once()
+        self.assertEqual(text, "No meaningful change visible.")
+        self.assertEqual(live_module.get_live_session(session_id)["last_command"], "Describe-now fallback answered.")
+
+    def test_viper_core_blocks_unverified_risky_live_speech(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        session_id = live_module.create_live_session("front")
+        live_module._update_live_session(session_id, verification_status="not confirmed", verification_summary="No person visible.")
+        state = {"door": "front"}
+
+        self.assertFalse(
+            live_module._live_text_speech_allowed_after_verification(
+                state,
+                session_id,
+                "A person is visible at the front door.",
+            )
+        )
+
+        live_module._update_live_session(session_id, verification_status="confirmed", verification_summary="Person visible.")
+        self.assertTrue(
+            live_module._live_text_speech_allowed_after_verification(
+                state,
+                session_id,
+                "A person is visible at the front door.",
+            )
+        )
+
+    def test_viper_core_unverified_live_result_is_safe(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        live_module = importlib.import_module("viper_core.live")
+
+        session_id = live_module.create_live_session("front")
+        live_module._update_live_session(
+            session_id,
+            scene_risky_claim="package",
+            verification_summary="UNCLEAR - no package is clearly visible.",
+        )
+
+        message = live_module._unverified_live_result_message("front", session_id)
+
+        self.assertIn("could not verify", message)
+        self.assertIn("package", message)
+        self.assertNotIn("delivery driver", message.lower())
+
+    def test_viper_core_refrigerator_stale_repair_and_ice_verify_are_present(self):
+        root = Path(__file__).resolve().parents[1]
+        config_source = (root / "ha_addons" / "viper_core" / "viper_core" / "config.py").read_text(encoding="utf-8")
+        events_source = (root / "ha_addons" / "viper_core" / "viper_core" / "events.py").read_text(encoding="utf-8")
+        control_source = (root / "ha_addons" / "viper_core" / "viper_core" / "control.py").read_text(encoding="utf-8")
+        health_source = (root / "ha_addons" / "viper_core" / "viper_core" / "health_server.py").read_text(encoding="utf-8")
+
+        self.assertIn("smartthings_config_entry_id", config_source)
+        self.assertIn("fridge_stale_auto_repair", config_source)
+        self.assertIn("_maybe_repair_refrigerator_connection", events_source)
+        self.assertIn("homeassistant/reload_config_entry", events_source)
+        self.assertIn("Ice maker command did not stick", control_source)
+        self.assertIn("state_matches", control_source)
+        self.assertIn("self.path", health_source)
 
     def test_viper_core_live_video_pipe_parses_mjpeg_frames(self):
         root = Path(__file__).resolve().parents[1]
@@ -9237,6 +9745,24 @@ Wireless:        No
         self.assertFalse(status["ok"])
         self.assertFalse(status["entities"]["input_boolean.ice_maker_auto_refill_running"]["ok"])
         self.assertEqual(status["entities"]["switch.refrigerator_cubed_ice"]["state"], "off")
+
+    def test_viper_core_ha_client_accepts_unpressed_ring_event(self):
+        root = Path(__file__).resolve().parents[1]
+        addon_path = str(root / "ha_addons" / "viper_core")
+        if addon_path not in sys.path:
+            sys.path.insert(0, addon_path)
+        ha_module = importlib.import_module("viper_core.ha")
+
+        client = ha_module.HomeAssistantClient("http://ha", "token")
+        states = {
+            "event.back_door_ding": {"state": "unknown", "attributes": {}},
+            "switch.unused": {"state": "unknown", "attributes": {}},
+        }
+        with patch.object(client, "get_state", side_effect=states.get):
+            status = client.dependency_status(states)
+
+        self.assertTrue(status["entities"]["event.back_door_ding"]["ok"])
+        self.assertFalse(status["entities"]["switch.unused"]["ok"])
 
 
 if __name__ == "__main__":

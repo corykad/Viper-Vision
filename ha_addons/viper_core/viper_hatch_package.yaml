@@ -1,0 +1,165 @@
+rest_command:
+  viper_hatch_off:
+    url: "http://local-viper-core:8099/api/hatch/action"
+    method: POST
+    content_type: "application/json"
+    payload: '{"device": "default", "action": "off"}'
+    timeout: 15
+  viper_hatch_favorite:
+    url: "http://local-viper-core:8099/api/hatch/action"
+    method: POST
+    content_type: "application/json"
+    payload: '{"device": "default", "action": "favorite", "value": "default"}'
+    timeout: 15
+  viper_hatch_nightlight_on:
+    url: "http://local-viper-core:8099/api/hatch/action"
+    method: POST
+    content_type: "application/json"
+    payload: '{"device": "default", "action": "color", "value": "ff9933", "brightness": 35}'
+    timeout: 15
+  viper_hatch_light_off:
+    url: "http://local-viper-core:8099/api/hatch/action"
+    method: POST
+    content_type: "application/json"
+    payload: '{"device": "default", "action": "light_off"}'
+    timeout: 15
+  viper_hatch_toddler_lock_on:
+    url: "http://local-viper-core:8099/api/hatch/action"
+    method: POST
+    content_type: "application/json"
+    payload: '{"device": "default", "action": "toddler_lock", "value": "on"}'
+    timeout: 15
+  viper_hatch_toddler_lock_off:
+    url: "http://local-viper-core:8099/api/hatch/action"
+    method: POST
+    content_type: "application/json"
+    payload: '{"device": "default", "action": "toddler_lock", "value": "off"}'
+    timeout: 15
+
+sensor:
+  - platform: rest
+    name: Viper Hatch State
+    resource: "http://local-viper-core:8099/api/hatch/summary"
+    unique_id: viper_hatch_state
+    method: GET
+    scan_interval: 30
+    timeout: 5
+    value_template: "{{ value_json.ready | default(false) }}"
+    json_attributes:
+      - connected
+      - ready
+      - online
+      - device
+
+template:
+  - sensor:
+      - name: "Jamie's Hatch Battery"
+        unique_id: "viper_hatch_battery"
+        device_class: battery
+        unit_of_measurement: "%"
+        state_class: measurement
+        availability: "{{ (state_attr('sensor.viper_hatch_state', 'device') or {}).get('battery') is number }}"
+        state: "{{ (state_attr('sensor.viper_hatch_state', 'device') or {}).get('battery') }}"
+      - name: "Jamie's Hatch Charging"
+        unique_id: "viper_hatch_charging"
+        availability: "{{ state_attr('sensor.viper_hatch_state', 'ready') | bool(false) }}"
+        state: "{{ (state_attr('sensor.viper_hatch_state', 'device') or {}).get('charging_label', 'Unknown') }}"
+      - name: "Jamie's Hatch Sound"
+        unique_id: "viper_hatch_sound"
+        availability: "{{ state_attr('sensor.viper_hatch_state', 'ready') | bool(false) }}"
+        state: >-
+          {% set d = state_attr('sensor.viper_hatch_state', 'device') or {} %}
+          {% if d.get('favorite_name') %}
+            {{ d.get('favorite_name') }}
+          {% elif d.get('sound_name') and d.get('sound_name') != 'None' %}
+            {{ d.get('sound_name') }}
+          {% else %}
+            Off
+          {% endif %}
+      - name: "Jamie's Hatch Volume"
+        unique_id: "viper_hatch_volume"
+        unit_of_measurement: "%"
+        availability: "{{ (state_attr('sensor.viper_hatch_state', 'device') or {}).get('volume') is number }}"
+        state: "{{ (state_attr('sensor.viper_hatch_state', 'device') or {}).get('volume') }}"
+  - binary_sensor:
+      - name: "Jamie's Hatch Low Battery"
+        unique_id: "viper_hatch_low_battery"
+        device_class: battery
+        availability: "{{ state_attr('sensor.viper_hatch_state', 'ready') | bool(false) }}"
+        state: "{{ (state_attr('sensor.viper_hatch_state', 'device') or {}).get('battery_low', false) | bool(false) }}"
+  - switch:
+      - name: "Jamie's Hatch"
+        unique_id: "viper_hatch_power"
+        availability: "{{ state_attr('sensor.viper_hatch_state', 'online') | bool(false) }}"
+        state: "{{ (state_attr('sensor.viper_hatch_state', 'device') or {}).get('power', false) | bool(false) }}"
+        turn_on:
+          - action: rest_command.viper_hatch_favorite
+          - delay: "00:00:01"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.viper_hatch_state
+        turn_off:
+          - action: rest_command.viper_hatch_off
+          - delay: "00:00:01"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.viper_hatch_state
+      - name: "Jamie's Hatch Nightlight"
+        unique_id: "viper_hatch_nightlight"
+        availability: "{{ state_attr('sensor.viper_hatch_state', 'online') | bool(false) }}"
+        state: "{{ (state_attr('sensor.viper_hatch_state', 'device') or {}).get('light', false) | bool(false) }}"
+        turn_on:
+          - action: rest_command.viper_hatch_nightlight_on
+          - delay: "00:00:01"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.viper_hatch_state
+        turn_off:
+          - action: rest_command.viper_hatch_light_off
+          - delay: "00:00:01"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.viper_hatch_state
+      - name: "Jamie's Hatch Toddler Lock"
+        unique_id: "viper_hatch_toddler_lock"
+        availability: "{{ state_attr('sensor.viper_hatch_state', 'online') | bool(false) }}"
+        state: "{{ (state_attr('sensor.viper_hatch_state', 'device') or {}).get('toddler_lock', false) | bool(false) }}"
+        turn_on:
+          - action: rest_command.viper_hatch_toddler_lock_on
+          - delay: "00:00:01"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.viper_hatch_state
+        turn_off:
+          - action: rest_command.viper_hatch_toddler_lock_off
+          - delay: "00:00:01"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.viper_hatch_state
+
+automation:
+  - id: viper_hatch_low_battery_alert
+    alias: "Viper Hatch: Low Battery Alert"
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.jamie_s_hatch_low_battery
+        to: "on"
+        for: "00:05:00"
+    conditions:
+      - condition: template
+        value_template: >-
+          {% set last = state_attr('automation.viper_hatch_low_battery_alert', 'last_triggered') %}
+          {{ last is none or (now() - last) > timedelta(hours=4) }}
+    actions:
+      - action: persistent_notification.create
+        data:
+          title: "Jamie's Hatch Low Battery"
+          message: >-
+            Jamie's Hatch is unplugged at {{ states('sensor.jamie_s_hatch_battery') }}% battery.
+            Place it on its charging base before bedtime.
+      - action: rest_command.viper_broadcast
+        data:
+          message: >-
+            Jamie's Hatch is unplugged at {{ states('sensor.jamie_s_hatch_battery') }} percent battery.
+            Please place it on its charging base.

@@ -13,6 +13,11 @@ from .web_ui import render_page
 
 
 LOGGER = logging.getLogger(__name__)
+MAX_REQUEST_BYTES = 20 * 1024 * 1024
+
+
+def _trusted_cooker_command(peer, content_type):
+    return peer == "172.30.32.2" and content_type == "application/json"
 
 
 class HealthServer:
@@ -31,25 +36,68 @@ class HealthServer:
     @staticmethod
     def _make_handler(state_provider, event_handler, control_handler, live_handler):
         class Handler(BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                parsed = urlparse(self.path)
+                path = _viper_path(parsed.path)
+                if path.startswith("/live-turn/") and path.endswith(".mp3"):
+                    turn_id = unquote(path[len("/live-turn/") : -len(".mp3")])
+                    if live.get_live_turn_stream(turn_id):
+                        self._send_audio_stream((), head_only=True, radio=False)
+                        return
+                if path.startswith("/tts-stream/") and path.endswith(".mp3"):
+                    token = unquote(path[len("/tts-stream/") : -len(".mp3")])
+                    if tts.get_elevenlabs_stream(token):
+                        self._send_audio_stream((), head_only=True, radio=False)
+                        return
+                if path.startswith("/chimes/") and control_handler:
+                    chime_path = control_handler.chime_path(unquote(path.rsplit("/", 1)[-1]))
+                    if chime_path:
+                        self._send_file(chime_path, head_only=True)
+                        return
+                if path.startswith("/tts/"):
+                    tts_path = tts.tts_path(unquote(path.rsplit("/", 1)[-1]))
+                    if tts_path:
+                        self._send_file(tts_path, head_only=True)
+                        return
+                self._send_json({"ok": False, "message": "Not found."}, code=404)
+
+            def _state(self, include_messages=False, lightweight=False):
+                try:
+                    return state_provider(include_messages=include_messages, lightweight=lightweight)
+                except TypeError:
+                    return state_provider()
+
             def do_GET(self):
                 parsed = urlparse(self.path)
                 path = _viper_path(parsed.path)
-                state = state_provider()
                 if path == "/":
                     query = parse_qs(parsed.query, keep_blank_values=True)
-                    self._send_html(render_page(state, (query.get("page") or ["dashboard"])[-1]))
+                    page = (query.get("page") or ["dashboard"])[-1]
+                    state = self._state(include_messages=(page == "vacuum-messages"))
+                    self._send_html(render_page(state, page))
                     return
                 if path.startswith("/ui/"):
                     page = path[len("/ui/") :].strip("/") or "dashboard"
                     if "/" not in page:
+                        state = self._state(include_messages=(page == "vacuum-messages"))
                         self._send_html(render_page(state, page))
                         return
                 if path == "/health":
+                    state = self._state(include_messages=False)
                     self._send_json(state)
                     return
                 if path == "/ready":
-                    code = 200 if state.get("home_assistant", {}).get("ok") else 503
-                    self._send_json(state, code=code)
+                    state = self._state(include_messages=False, lightweight=True)
+                    ready_ok = bool(state.get("home_assistant", {}).get("ok"))
+                    self._send_json(
+                        {
+                            "ok": ready_ok,
+                            "ready": ready_ok,
+                            "service": state.get("service", "Viper Core"),
+                            "version": state.get("version", ""),
+                        },
+                        code=200 if ready_ok else 503,
+                    )
                     return
                 if path.startswith("/api/live/doorbell/") and live_handler:
                     query = parse_qs(parsed.query, keep_blank_values=True)
@@ -60,12 +108,30 @@ class HealthServer:
                     session_id = unquote(path.rsplit("/", 1)[-1])
                     self._send_html(_doorbell_session_page(session_id))
                     return
+                if path.startswith("/live-turn/") and path.endswith(".mp3"):
+                    turn_id = unquote(path[len("/live-turn/") : -len(".mp3")])
+                    stream = live.get_live_turn_stream(turn_id)
+                    if stream:
+                        LOGGER.info("OpenAI Live turn stream requested %.2fs after turn began.",
+                                    time.monotonic() - stream.started)
+                        self._send_audio_stream(stream.chunks(), radio=False)
+                        return
+                    self._send_json({"ok": False, "message": "Live turn audio stream is not available."}, code=404)
+                    return
                 if path.startswith("/live-audio/"):
                     name = unquote(path.rsplit("/", 1)[-1])
-                    session_id = name[:-4] if name.endswith(".mp3") else name
+                    if name.endswith(".wav"):
+                        session_id = name[:-4]
+                        content_type = "audio/wav"
+                    elif name.endswith(".mp3"):
+                        session_id = name[:-4]
+                        content_type = "audio/mpeg"
+                    else:
+                        session_id = name
+                        content_type = "audio/mpeg"
                     stream = live.live_audio_stream(session_id)
                     if stream:
-                        self._send_audio_stream(stream)
+                        self._send_audio_stream(stream, content_type=content_type)
                         return
                     self._send_json({"ok": False, "message": "Live audio stream is not available."}, code=404)
                     return
@@ -87,6 +153,19 @@ class HealthServer:
                     if tts_path:
                         self._send_file(tts_path)
                         return
+                if path.startswith("/live-turn/") and path.endswith(".mp3"):
+                    turn_id = unquote(path[len("/live-turn/") : -len(".mp3")])
+                    if live.get_live_turn_stream(turn_id):
+                        self._send_audio_stream((), head_only=True, radio=False)
+                        return
+                if path.startswith("/tts-stream/") and path.endswith(".mp3"):
+                    token = unquote(path[len("/tts-stream/") : -len(".mp3")])
+                    stream = tts.get_elevenlabs_stream(token)
+                    if stream:
+                        LOGGER.info("ElevenLabs audio stream requested %.2fs after synthesis began.",
+                                    time.monotonic() - stream.started)
+                        self._send_audio_stream(stream.chunks(), radio=False)
+                        return
                 if control_handler:
                     result = control_handler.handle_get(path)
                     if result is not None:
@@ -97,8 +176,26 @@ class HealthServer:
             def do_POST(self):
                 parsed = urlparse(self.path)
                 path = _viper_path(parsed.path)
+                if path in {"/api/instantpot/action", "/ui/instantpot/action"}:
+                    if self.client_address[0] != "172.30.32.2":
+                        self._send_json({"ok": False, "message": "Open Viper through Home Assistant to control the cooker."}, code=403)
+                        return
+                    if not _trusted_cooker_command(self.client_address[0], self.headers.get_content_type()):
+                        self._send_json({"ok": False, "message": "Cooker commands require a JSON request."}, code=415)
+                        return
                 parts = [item for item in path.strip("/").split("/") if item]
-                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    self._send_json({"ok": False, "message": "Invalid Content-Length."}, code=400)
+                    return
+                if length < 0:
+                    self._send_json({"ok": False, "message": "Invalid Content-Length."}, code=400)
+                    return
+                if length > MAX_REQUEST_BYTES:
+                    self.close_connection = True
+                    self._send_json({"ok": False, "message": "Request body is too large."}, code=413)
+                    return
                 raw_bytes = self.rfile.read(length) if length else b""
                 if path.startswith("/ui/"):
                     self._handle_ui_post(path, raw_bytes)
@@ -113,6 +210,13 @@ class HealthServer:
                     except json.JSONDecodeError:
                         self._send_json({"ok": False, "message": "Request body must be JSON."}, code=400)
                         return
+                if not isinstance(payload, dict):
+                    self._send_json({"ok": False, "message": "Request body must be a JSON object."}, code=400)
+                    return
+                if path == "/api/test/live-audio-relay" and event_handler:
+                    result = event_handler("live_audio_relay_test", payload)
+                    self._send_json(result, code=200 if result.get("ok") else 400)
+                    return
                 if path == "/api/test/pushover" and event_handler:
                     result = event_handler(
                         "pushover_test",
@@ -126,20 +230,18 @@ class HealthServer:
                 if control_handler:
                     result = control_handler.handle_post(path, payload)
                     if result is not None:
-                        self._send_json(result, code=200 if result.get("ok", True) else 404)
+                        code = 200 if result.get("ok", True) else (503 if path in ("/api/setup/front-test", "/api/setup/back-test") else 404)
+                        self._send_json(result, code=code)
                         return
                 if not event_handler:
                     self._send_json({"ok": False, "message": "Event handling is not configured."}, code=503)
                     return
-                if len(parts) < 2 or parts[0] != "event":
-                    legacy = _legacy_event(path, payload)
-                    if not legacy:
-                        LOGGER.warning("Unknown endpoint: raw path=%s normalized path=%s payload=%s", self.path, path, payload)
-                        self._send_json({"ok": False, "message": "Unknown endpoint."}, code=404)
-                        return
-                    event_type, payload = legacy
-                else:
-                    event_type = parts[1]
+                resolved = _resolve_event(path, payload)
+                if not resolved:
+                    LOGGER.warning("Unknown API endpoint rejected; URL and request body omitted.")
+                    self._send_json({"ok": False, "message": "Unknown endpoint."}, code=404)
+                    return
+                event_type, payload = resolved
                 result = event_handler(event_type, payload)
                 self._send_json(result, code=200 if result.get("ok") else 400)
 
@@ -153,26 +255,34 @@ class HealthServer:
                 wants_json = str(self.headers.get("X-Viper-Async") or "").lower() == "true"
                 if path == "/ui/chimes/upload":
                     filename, content = _multipart_file(raw_bytes, self.headers.get("Content-Type", ""))
-                    control_handler.upload_chime(filename, content)
-                    self._redirect(self._return_path())
+                    result = control_handler.upload_chime(filename, content)
+                    self._send_html(_simple_page("Chime Upload", f'<p role="status">{_html(result.get("message") or "Upload complete.")}</p><a href="{_html(self._return_path())}">Return to controls</a>'),
+                                    code=200 if result.get("ok") else 400)
                     return
                 if path == "/ui/chimes/upload-folder":
-                    for filename, content in _multipart_files(raw_bytes, self.headers.get("Content-Type", "")):
-                        control_handler.upload_chime(filename, content)
-                    self._redirect(self._return_path())
+                    results = [control_handler.upload_chime(filename, content) for filename, content in _multipart_files(raw_bytes, self.headers.get("Content-Type", ""))]
+                    message = " ".join(result.get("message") or "Upload complete." for result in results) or "No files were selected."
+                    self._send_html(_simple_page("Chime Upload", f'<p role="status">{_html(message)}</p><a href="{_html(self._return_path())}">Return to controls</a>'))
                     return
                 payload = _form_payload(raw_bytes)
-                result = _ui_action(path, payload, control_handler, event_handler)
+                try:
+                    result = _ui_action(path, payload, control_handler, event_handler)
+                except ValueError as exc:
+                    result = {"ok": False, "message": str(exc)}
                 if result is None:
-                    LOGGER.warning("Unknown UI action: raw path=%s normalized path=%s payload=%s", self.path, path, payload)
+                    LOGGER.warning("Unknown UI action rejected; URL and request body omitted.")
                     self._send_json({"ok": False, "message": "Unknown UI action."}, code=404)
                     return
                 if wants_json:
                     self._send_json(result, code=200 if result.get("ok", True) else 400)
                     return
-                self._redirect(self._return_path())
+                message = _command_result(result).get("message", "Request accepted. Check reported status.")
+                self._send_html(_simple_page("Command Result", f'<p role="status">{_html(message)}</p><a href="{_html(self._return_path())}">Return to controls</a>'),
+                                code=200 if result.get("ok", True) else 400)
 
             def _send_json(self, payload, code=200):
+                if self.command == "POST":
+                    payload = _command_result(payload)
                 body = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -182,10 +292,18 @@ class HealthServer:
                 try:
                     self.wfile.write(body)
                 except (BrokenPipeError, ConnectionResetError):
-                    LOGGER.debug("Client disconnected while streaming %s.", path)
+                    LOGGER.debug("Client disconnected while streaming response.")
 
             def _send_html(self, html, code=200):
-                body = str(html or "").encode("utf-8")
+                base = "/"
+                ingress = self.headers.get("X-Ingress-Path") or urlparse(self.path).path
+                parts = ingress.strip("/").split("/")
+                if len(parts) >= 3 and parts[:2] == ["api", "hassio_ingress"]:
+                    base = "/" + "/".join(parts[:3]) + "/"
+                markup = str(html or "")
+                markup = markup.replace('action="/ui/', f'action="{_html(base)}ui/')
+                markup = markup.replace('action="ui/', f'action="{_html(base)}ui/')
+                body = markup.encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
@@ -196,22 +314,57 @@ class HealthServer:
                 except (BrokenPipeError, ConnectionResetError):
                     LOGGER.debug("Client disconnected while streaming HTML.")
 
-            def _send_file(self, path):
-                body = path.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", mimetypes.guess_type(str(path))[0] or "application/octet-stream")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
+            def _send_file(self, path, head_only=False):
                 try:
-                    self.wfile.write(body)
+                    file_size = path.stat().st_size
+                except OSError:
+                    self._send_json({"ok": False, "message": "File is not available."}, code=404)
+                    return
+                content_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+                range_header = self.headers.get("Range") or ""
+                byte_range = _parse_byte_range(range_header, file_size) if range_header else None
+                if range_header and byte_range is None:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{file_size}")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if byte_range:
+                    start, end = byte_range
+                    length = end - start + 1
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                else:
+                    start, end = 0, max(0, file_size - 1)
+                    length = file_size
+                    self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(length))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "public, max-age=300")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if head_only:
+                    return
+                try:
+                    with path.open("rb") as file_obj:
+                        file_obj.seek(start)
+                        remaining = length
+                        while remaining > 0:
+                            chunk = file_obj.read(min(64 * 1024, remaining))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
                 except (BrokenPipeError, ConnectionResetError):
-                    LOGGER.debug("Client disconnected while streaming %s.", path)
+                    LOGGER.debug("Client disconnected while streaming file.")
 
             def _send_sse(self, events):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache, no-store")
-                self.send_header("Connection", "keep-alive")
+                self.send_header("Connection", "close")
                 self.end_headers()
                 try:
                     for item in events:
@@ -219,21 +372,26 @@ class HealthServer:
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
                     LOGGER.debug("Client disconnected from live stream.")
+                finally:
+                    self.close_connection = True
 
-            def _send_audio_stream(self, chunks):
+            def _send_audio_stream(self, chunks, head_only=False, radio=True, content_type="audio/mpeg"):
                 self.send_response(200)
-                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Cache-Control", "no-cache, no-store")
                 self.send_header("Accept-Ranges", "none")
-                self.send_header("TransferMode.DLNA.ORG", "Streaming")
-                self.send_header(
-                    "ContentFeatures.DLNA.ORG",
-                    "DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000",
-                )
-                self.send_header("icy-name", "Viper Doorbell Live")
-                self.send_header("icy-metaint", "0")
+                if radio and content_type == "audio/mpeg":
+                    self.send_header("TransferMode.DLNA.ORG", "Streaming")
+                    self.send_header(
+                        "ContentFeatures.DLNA.ORG",
+                        "DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000",
+                    )
+                    self.send_header("icy-name", "Viper Doorbell Live")
+                    self.send_header("icy-metaint", "0")
                 self.send_header("Connection", "close")
                 self.end_headers()
+                if head_only:
+                    return
                 try:
                     for chunk in chunks:
                         if chunk:
@@ -250,11 +408,38 @@ class HealthServer:
             def _return_path(self):
                 referer = self.headers.get("Referer") or "/"
                 parsed_referer = urlparse(referer)
-                if parsed_referer.path == "/":
-                    return "/" + (f"?{parsed_referer.query}" if parsed_referer.query else "")
+                normalized = _viper_path(parsed_referer.path)
+                if normalized == "/" or normalized.startswith("/ui/"):
+                    return parsed_referer.path + (f"?{parsed_referer.query}" if parsed_referer.query else "")
                 return "/"
 
         return Handler
+
+
+def _command_result(result):
+    """Supply truthful feedback without changing existing flags, data or explicit detail."""
+    if not isinstance(result, dict) or 'ok' not in result:
+        return result
+    result = dict(result)
+    if not str(result.get('message') or '').strip():
+        if result.get('outcome_unknown') is True:
+            message = 'The result is unknown. Check reported status before trying again.'
+        elif result.get('confirmed') is True:
+            message = 'Change confirmed by reported state.'
+        elif result.get('confirmed') is False:
+            message = 'Request sent; the change has not been confirmed. Check reported status.'
+        else:
+            message = 'Request accepted. Check reported status.' if result['ok'] else 'Request failed. Check reported status before trying again.'
+        result['message'] = message
+    return result
+
+
+def _resolve_event(path, payload):
+    """Current and compatibility URLs feed exactly one existing event handler."""
+    parts = [item for item in str(path or '').strip('/').split('/') if item]
+    if len(parts) >= 2 and parts[0] == 'event':
+        return parts[1], payload
+    return _legacy_event(path, payload)
 
 
 def _legacy_event(path, payload):
@@ -293,6 +478,31 @@ def _viper_path(path):
         if index >= 0:
             return path[index:]
     return path
+
+
+def _parse_byte_range(range_header, file_size):
+    text = str(range_header or "").strip().lower()
+    if not text.startswith("bytes=") or "," in text:
+        return None
+    spec = text[len("bytes=") :].strip()
+    if "-" not in spec or file_size < 0:
+        return None
+    start_text, end_text = spec.split("-", 1)
+    try:
+        if start_text == "":
+            suffix_length = int(end_text)
+            if suffix_length <= 0:
+                return None
+            start = max(0, file_size - suffix_length)
+            end = max(0, file_size - 1)
+        else:
+            start = int(start_text)
+            end = int(end_text) if end_text else file_size - 1
+    except ValueError:
+        return None
+    if start < 0 or end < start or start >= file_size:
+        return None
+    return start, min(end, file_size - 1)
 
 
 def _doorbell_session_page(session_id):
@@ -386,6 +596,10 @@ def _simple_page(title, body):
     body {{ font-family: system-ui, sans-serif; margin: 0; background: #f6f7f8; color: #171717; }}
     main {{ max-width: 760px; margin: 0 auto; padding: 24px; }}
     a, audio {{ display: block; margin: 12px 0; }}
+      main {{ overflow-wrap: anywhere; }}
+      audio {{ max-width: 100%; }}
+      a {{ min-height: 24px; }}
+      :focus-visible {{ outline: 3px solid #005fcc; outline-offset: 3px; }}
   </style>
 </head>
 <body><main><h1>{_html(title)}</h1>{body}</main></body>
@@ -429,6 +643,8 @@ def _form_payload(raw_bytes):
 
 
 def _ui_action(path, payload, control_handler, event_handler):
+    if path.startswith("/ui/setup/"):
+        return control_handler.handle_post(path.replace("/ui/", "/api/", 1), payload)
     if path == "/ui/control/armed":
         return control_handler.handle_post("/api/control/armed", payload)
     if path == "/ui/control/global_mute":
@@ -452,6 +668,8 @@ def _ui_action(path, payload, control_handler, event_handler):
         return control_handler.handle_post("/api/control/chimes", payload)
     if path == "/ui/settings":
         return control_handler.handle_post("/api/control/settings", payload)
+    if path == "/ui/doorbell/gpt-live-motion/stop":
+        return control_handler.handle_post("/api/doorbell/gpt-live-motion/stop", payload)
     if path == "/ui/voice/settings":
         return control_handler.handle_post("/api/control/settings", payload)
     if path == "/ui/voice/test" and event_handler:
@@ -460,6 +678,8 @@ def _ui_action(path, payload, control_handler, event_handler):
         return event_handler("voice_test", {"message": message, "channel": "utilities"})
     if path == "/ui/hvac":
         return control_handler.handle_post("/api/control/hvac", payload)
+    if path == "/ui/hvac/resend":
+        return control_handler.handle_post("/api/control/hvac/resend", payload)
     if path == "/ui/vacuum":
         return control_handler.handle_post("/api/control/vacuum", payload)
     if path == "/ui/vacuum/control":
@@ -490,10 +710,16 @@ def _ui_action(path, payload, control_handler, event_handler):
         return event_handler("fridge", {"appliance": "freezer", "state": "open"})
     if path == "/ui/test/fridge/freezer_closed" and event_handler:
         return event_handler("fridge", {"appliance": "freezer", "state": "closed"})
+    if path == "/ui/test/live-audio-relay" and event_handler:
+        return event_handler("live_audio_relay_test", payload)
     if path == "/ui/test/pushover" and event_handler:
         return event_handler("pushover_test", {"title": "Viper Core Test", "message": "Viper Core Pushover is working."})
     if path == "/ui/broadcast" and event_handler:
         return event_handler("broadcast", {"message": payload.get("message", ""), "channel": "manual"})
+    if path == "/ui/desktop/restart-rim" and event_handler:
+        return event_handler("desktop_recovery", {"action": "restart_rim"})
+    if path == "/ui/desktop/reboot" and event_handler:
+        return event_handler("desktop_recovery", {"action": "reboot"})
     return None
 
 

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import logging
@@ -11,6 +12,14 @@ from tempfile import TemporaryDirectory
 
 
 LOGGER = logging.getLogger(__name__)
+DEFAULT_OPENAI_VISION_MODEL = "gpt-6.2-astra"
+LEGACY_OPENAI_VISION_MODELS = {
+    "gpt-5.5",
+    "gpt-5.6",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+}
 DOORBELL_PROMPT = (
     "Describe this doorbell camera image for a blind homeowner in one concise, natural sentence. "
     "Mention people, actions, vehicles, animals, packages, and anything unusual. "
@@ -60,40 +69,74 @@ AI_DESCRIPTION_STYLE_PROMPTS = {
 }
 
 
-def describe_doorbell(config, ha_client, door):
+def describe_doorbell(config, ha_client, door, frame_limit=2):
+    try:
+        frames = capture_doorbell_frames(config, ha_client, door, frame_limit=frame_limit)
+        return describe_doorbell_frames(config, door, frames)
+    except Exception as exc:
+        LOGGER.warning("Doorbell AI description failed: %s", exc)
+        return ""
+
+
+def describe_doorbell_frames(config, door, frames, detailed=False):
     provider = _ai_provider(config)
     api_key = _api_key(config, provider)
-    if not api_key:
-        return ""
-    stream_url = _stream_url(config, door)
-    if not stream_url or not shutil.which("ffmpeg"):
-        LOGGER.warning("Doorbell AI requires an RTSP stream and ffmpeg.")
+    if not api_key or not frames:
         return ""
     try:
-        live_stream = _prepare_live_stream(config, ha_client, door)
-        try:
-            frames = _capture_stream_frames(stream_url, 2)
-        finally:
-            _cleanup_live_stream(ha_client, live_stream)
-        if not frames:
-            return ""
-        prompt = _with_door_context(_photo_prompt(config, door), door)
+        prompt = _with_door_context(
+            ("Describe these frames from one live doorbell conversation for a blind homeowner. "
+             "Describe visible people, clothing, packages, movement, and meaningful changes in two or three "
+             "sentences. Do not infer identity, intent, or an action you cannot see.")
+            if detailed else _photo_prompt(config, door), door)
         if provider == "openai":
             return describe_images_with_openai(
-                frames[:2],
+                frames[:3],
                 prompt,
                 api_key,
-                getattr(config, "openai_vision_model", "gpt-5.6-terra"),
+                _openai_vision_model(getattr(config, "openai_vision_model", "")),
             )
         return describe_images_with_gemini(
-            frames[:2],
+            frames[:3],
             prompt,
             api_key,
-            getattr(config, "gemini_vision_model", "gemini-3.5-flash"),
+            getattr(config, "gemini_vision_model", "gemini-4-hydrogen"),
         )
     except Exception as exc:
         LOGGER.warning("Doorbell AI description failed: %s", exc)
         return ""
+
+
+def capture_doorbell_frames(config, ha_client, door, frame_limit=2, stop_event=None):
+    """Capture fresh frames from the explicitly selected source, without fallback."""
+    prefix = "back" if str(door).startswith("back") else "front"
+    source = getattr(config, f"{prefix}_door_video_source", "rtsp")
+    if source == "ring_native":
+        from .ring_camera import CameraError, capture
+
+        entity = getattr(config, f"{prefix}_door_camera_entity", "")
+        if not entity or not ha_client.available():
+            raise CameraError("Native Ring capture requires a camera and Home Assistant connection.")
+        try:
+            url = ha_client.websocket_url()
+        except ValueError as exc:
+            raise CameraError(str(exc)) from exc
+        capture_options = {"frame_limit": frame_limit}
+        if stop_event is not None:
+            capture_options["stop_event"] = stop_event
+        result = asyncio.run(capture(url, ha_client.token, entity, **capture_options))
+        LOGGER.info("Native Ring frame capture took %.2fs.", result["elapsed_seconds"])
+        return [(frame["jpeg"], "image/jpeg") for frame in result["frames"]]
+    if source != "rtsp":
+        raise ValueError("Unknown doorbell video source.")
+    stream_url = _stream_url(config, door)
+    if not stream_url or not shutil.which("ffmpeg"):
+        raise RuntimeError("Doorbell RTSP capture requires a stream and ffmpeg.")
+    live_stream = _prepare_live_stream(config, ha_client, door)
+    try:
+        return _capture_stream_frames(stream_url, 2)
+    finally:
+        _cleanup_live_stream(ha_client, live_stream)
 
 
 def describe_live_doorbell(config, ha_client, door, seconds=None, mode="manual"):
@@ -103,6 +146,24 @@ def describe_live_doorbell(config, ha_client, door, seconds=None, mode="manual")
         return ""
     seconds = _bounded_int(seconds, getattr(config, "doorbell_live_video_seconds", 4), 2, 10)
     prompt = _with_door_context(_video_prompt(config, mode), door)
+    source = getattr(config, f"{'back' if str(door).startswith('back') else 'front'}_door_video_source", "rtsp")
+    if source == "ring_native":
+        try:
+            frames = capture_native_sequence(config, ha_client, door, seconds)
+            if not frames:
+                raise RuntimeError("The Ring camera returned no live frames.")
+            if provider == "gemini":
+                return describe_video_with_gemini(
+                    _encode_native_video(frames), "video/mp4", prompt, api_key,
+                    getattr(config, "gemini_vision_model", "gemini-4-hydrogen"),
+                )
+            return describe_images_with_openai(
+                [(frame, "image/jpeg") for frame in frames], prompt, api_key,
+                _openai_vision_model(getattr(config, "openai_vision_model", "")),
+            )
+        except Exception as exc:
+            LOGGER.warning("Doorbell native Ring video analysis failed: %s", exc)
+            return ""
     stream_url = _stream_url(config, door)
     if stream_url and shutil.which("ffmpeg"):
         live_stream = _prepare_live_stream(config, ha_client, door)
@@ -113,7 +174,7 @@ def describe_live_doorbell(config, ha_client, door, seconds=None, mode="manual")
                     seconds,
                     prompt,
                     api_key,
-                    getattr(config, "gemini_vision_model", "gemini-3.5-flash"),
+                    getattr(config, "gemini_vision_model", "gemini-4-hydrogen"),
                 )
             frames = _capture_stream_frames(stream_url, seconds)
             if frames:
@@ -121,7 +182,7 @@ def describe_live_doorbell(config, ha_client, door, seconds=None, mode="manual")
                     frames,
                     prompt,
                     api_key,
-                    getattr(config, "openai_vision_model", "gpt-5.6-terra"),
+                    _openai_vision_model(getattr(config, "openai_vision_model", "")),
                 )
         except Exception as exc:
             LOGGER.warning("Doorbell RTSP analysis failed: %s", exc)
@@ -129,6 +190,40 @@ def describe_live_doorbell(config, ha_client, door, seconds=None, mode="manual")
             _cleanup_live_stream(ha_client, live_stream)
     LOGGER.warning("Doorbell live analysis requires an RTSP stream and ffmpeg.")
     return ""
+
+
+def capture_native_sequence(config, ha_client, door, seconds, fps=1):
+    from .ring_camera import stream
+
+    prefix = "back" if str(door).startswith("back") else "front"
+    entity = getattr(config, f"{prefix}_door_camera_entity", "")
+    if not entity or not ha_client.available():
+        raise RuntimeError("Native Ring capture requires a camera and Home Assistant connection.")
+    frames = []
+
+    async def collect(frame):
+        frames.append(frame["jpeg"])
+
+    asyncio.run(stream(ha_client.websocket_url(), ha_client.token, entity, seconds, collect, fps=fps))
+    return frames
+
+
+def _encode_native_video(frames):
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("Video encoding requires ffmpeg.")
+    with TemporaryDirectory(prefix="viper_core_native_video_") as temp_dir:
+        directory = Path(temp_dir)
+        for index, frame in enumerate(frames):
+            (directory / f"frame_{index:04d}.jpg").write_bytes(frame)
+        path = directory / "ring.mp4"
+        result = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-framerate", "1",
+             "-i", str(directory / "frame_%04d.jpg"), "-an", "-c:v", "mpeg4", "-q:v", "5", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr or "Video encoding failed.").strip()[:500])
+        return path.read_bytes()
 
 
 def describe_stream_video_with_gemini(stream_url, seconds, prompt, api_key, model):
@@ -253,9 +348,12 @@ def describe_images_with_gemini(frames, prompt, api_key, model):
                 }
             }
         )
+    generation_config = {"temperature": 0.2}
+    if model in {"gemini-4-hydrogen", "gemini-3.5-flash", "gemini-3.6-flash"}:
+        generation_config["thinkingConfig"] = {"thinkingLevel": "low"}
     payload = {
         "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {"temperature": 0.2},
+        "generationConfig": generation_config,
     }
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
     request = urllib.request.Request(
@@ -323,7 +421,7 @@ def describe_images_with_openai(frames, prompt, api_key, model):
         encoded = base64.b64encode(image_bytes).decode("ascii")
         content.append({"type": "input_image", "image_url": f"data:{_safe_mime(mime_type)};base64,{encoded}"})
     payload = {
-        "model": str(model or "gpt-5.6-terra"),
+        "model": _openai_vision_model(model),
         "input": [{"role": "user", "content": content}],
     }
     request = urllib.request.Request(
@@ -413,8 +511,21 @@ def _extract_openai_text(data):
 
 
 def _ai_provider(config):
-    provider = str(getattr(config, "ai_provider", "gemini") or "gemini").strip().lower()
-    return provider if provider in {"gemini", "openai"} else "gemini"
+    provider = str(getattr(config, "ai_provider", "openai") or "openai").strip().lower()
+    if provider not in {"gemini", "openai"}:
+        provider = "openai"
+    if provider == "openai" and not _api_key(config, "openai") and _api_key(config, "gemini"):
+        return "gemini"
+    if provider == "gemini" and not _api_key(config, "gemini") and _api_key(config, "openai"):
+        return "openai"
+    return provider
+
+
+def _openai_vision_model(model):
+    model = str(model or "").strip()
+    if not model or model in LEGACY_OPENAI_VISION_MODELS:
+        return DEFAULT_OPENAI_VISION_MODEL
+    return model
 
 
 def _api_key(config, provider):

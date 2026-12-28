@@ -6,7 +6,13 @@ from pathlib import Path
 
 
 def build_status_snapshot(ha, state, control_state):
-    control = control_state.public_state() if control_state else {}
+    if control_state:
+        try:
+            control = control_state.public_state(include_messages=False)
+        except TypeError:
+            control = control_state.public_state()
+    else:
+        control = {}
     return {
         "system": _system_status(),
         "home_assistant": _home_assistant_status(ha, state),

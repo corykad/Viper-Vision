@@ -2,6 +2,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 
 
 class HomeAssistantClient:
@@ -12,6 +13,16 @@ class HomeAssistantClient:
 
     def available(self):
         return bool(self.base_url and self.token)
+
+    def websocket_url(self):
+        parts = urlsplit(self.base_url)
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            raise ValueError("Home Assistant URL must use HTTP or HTTPS.")
+        path = parts.path.rstrip("/")
+        if parts.hostname == "supervisor" and path == "/core/api":
+            path = "/core"
+        return urlunsplit(("wss" if parts.scheme == "https" else "ws", parts.netloc,
+                           path + "/websocket", "", ""))
 
     def api_status(self):
         started = time.monotonic()
@@ -39,6 +50,13 @@ class HomeAssistantClient:
                 "ok": True,
                 "reason": "ok",
                 "message": message or "Home Assistant API is reachable.",
+                "latency_ms": int((time.monotonic() - started) * 1000),
+            }
+        except json.JSONDecodeError:
+            return {
+                "ok": False,
+                "reason": "invalid_response",
+                "message": "Home Assistant API returned invalid JSON.",
                 "latency_ms": int((time.monotonic() - started) * 1000),
             }
         except urllib.error.HTTPError as exc:
@@ -89,7 +107,7 @@ class HomeAssistantClient:
             try:
                 state = self.get_state(entity_id)
                 current = str((state or {}).get("state") or "unknown").lower()
-                healthy = current not in {"unknown", "unavailable"}
+                healthy = bool(state) and current != "unavailable" and (entity_id.startswith("event.") or current != "unknown")
                 results[entity_id] = {
                     "ok": healthy,
                     "state": current,

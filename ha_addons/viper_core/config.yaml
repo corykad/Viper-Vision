@@ -1,45 +1,45 @@
 name: Viper Core
-version: "0.1.54"
+version: "0.4.53"
 slug: viper_core
 description: Always-on Viper event engine for Home Assistant
-url: https://github.com/corykad/Viper-Vision
+url: https://github.com/corykad/viper-core-addon
 arch:
   - aarch64
   - amd64
-  - armv7
 startup: services
 boot: auto
 init: false
 ingress: true
 ingress_port: 8099
+watchdog: "http://[HOST]:[PORT:8099]/ready"
 panel_icon: mdi:snake
 panel_title: Viper Core
 hassio_api: true
+# Supervisor requires manager access to read another add-on's logs.
+hassio_role: manager
 homeassistant_api: true
 ports:
-  8099/tcp: 8099
+  8099/tcp: null
 ports_description:
   8099/tcp: Viper Core health and setup page
 map:
   - media:rw
 options:
+  matterbridge_addon_slug: "246dd49f_matterbridge"
   log_level: info
   health_check_seconds: 60
   enabled_features:
     doorbell: true
-    fridge: true
-    vacuum: true
-    hvac: true
-    ice_maker: true
+    fridge: false
+    vacuum: false
+    hvac: false
+    ice_maker: false
   notification_service: persistent_notification.create
   tts_service: tts.google_say
-  tts_targets:
-    - media_player.entryway_speaker
-  direct_sonos_targets:
-    - 192.168.4.34
+  tts_targets: []
+  direct_sonos_targets: []
   alexa_notify_service: notify.alexa_media
-  alexa_targets:
-    - media_player.cory_s_sonos_beam
+  alexa_targets: []
   doorbell_speaker_service: ""
   fridge_speaker_service: ""
   vacuum_speaker_service: ""
@@ -51,10 +51,15 @@ options:
   gemini_api_key: ""
   openai_api_key: ""
   gemini_vision_model: gemini-3.5-flash
-  openai_vision_model: gpt-5.6-terra
+  openai_vision_model: gpt-6-astra
+  smartthings_config_entry_id: ""
+  fridge_stale_auto_repair: false
   fallback_ha_url: ""
   fallback_ha_token: ""
 schema:
+  hatch_email: str?
+  hatch_password: password?
+  matterbridge_addon_slug: str
   log_level: list(trace|debug|info|warning|error)
   health_check_seconds: int(15,3600)
   enabled_features:
@@ -85,5 +90,7 @@ schema:
   openai_api_key: password?
   gemini_vision_model: str?
   openai_vision_model: str?
+  smartthings_config_entry_id: str?
+  fridge_stale_auto_repair: bool
   fallback_ha_url: str?
-  fallback_ha_token: str?
+  fallback_ha_token: password?

@@ -9,16 +9,23 @@ from .control import ControlApi, ControlState
 from .events import EventProcessor
 from .ha import HomeAssistantClient
 from .health_server import HealthServer
-from .live import doorbell_live_events, gemini_true_live_doorbell_events
+from .live import doorbell_live_events, gemini_true_live_doorbell_events, openai_live_doorbell_events
 from .status import build_status_snapshot
+from .bridge_status import bridge_status
+from . import __version__
+from .doorbell_listener import DoorbellListener
+from .setup import SetupService
+from .hatch_probe import start_hatch_probe
+from .hatch_control import HatchControl
+from .fridge_entities import ICE_MAKER, FRIDGE_DOOR, FREEZER_DOOR
 
 
 LOGGER = logging.getLogger("viper_core")
 STOP_EVENT = threading.Event()
 REQUIRED_ENTITY_IDS = [
-    "switch.refrigerator_cubed_ice",
-    "binary_sensor.refrigerator_fridge_door",
-    "binary_sensor.refrigerator_freezer_door",
+    ICE_MAKER,
+    FRIDGE_DOOR,
+    FREEZER_DOOR,
     "input_boolean.keep_ice_maker_on",
     "input_boolean.ice_maker_auto_refill_running",
     "counter.ice_usage_counter",
@@ -43,11 +50,17 @@ def main():
     client = HomeAssistantClient(config.ha_url, config.ha_token)
     control_state = ControlState()
     control_api = ControlApi(control_state, client)
+    control_api.hatch = HatchControl()
     events = EventProcessor(config, client, control_state)
+    control_api.events = events
+    listener = DoorbellListener(config, control_state, events.handle)
+    setup = SetupService(control_state, client, config, events, listener)
+    control_api.setup_service = setup
+    listener.start()
     state = {
         "ok": False,
         "service": "Viper Core",
-        "version": "0.1.28",
+        "version": __version__,
         "config": config.public_dict(),
         "home_assistant": {"ok": False, "message": "No health check has run yet."},
         "dependencies": {"ok": False, "message": "No dependency check has run yet."},
@@ -56,9 +69,21 @@ def main():
         "recent_events": events.recent_events,
     }
 
-    def current_state():
+    def current_state(include_messages=False, lightweight=False):
+        if lightweight:
+            return {
+                "ok": state.get("ok", False),
+                "service": state.get("service", "Viper Core"),
+                "version": state.get("version", __version__),
+                "home_assistant": dict(state.get("home_assistant") or {}),
+            }
         state["recent_events"] = list(events.recent_events)
-        state["control"] = control_state.public_state()
+        state["control"] = control_api.public_state(include_messages=include_messages)
+        state["hvac_commands"] = control_api.hvac_commands()
+        state["hvac_history"] = control_api.hvac_history()
+        state["fridge_health"] = events.fridge_health
+        state["doorbell_listener"] = dict(listener.status)
+        state["setup"] = setup.snapshot()
         state["runtime"] = {"ffmpeg": shutil.which("ffmpeg") or ""}
         state["ha_status"] = build_status_snapshot(client, state, control_state)
         return dict(state)
@@ -71,6 +96,9 @@ def main():
         force_confirmation = str(_query_value(query, "force_confirmation", "false")).strip().lower() in {"1", "true", "yes", "on"}
         mode = str(_query_value(query, "mode", "rolling")).strip().lower()
         session_id = str(_query_value(query, "session_id", "") or "").strip()
+        if mode == "openai_live":
+            voice = str(_query_value(query, "voice", "marin") or "marin").strip()
+            return openai_live_doorbell_events(config, client, control_state, door, seconds, speak, all_speakers, force_confirmation, session_id=session_id, voice=voice)
         if mode == "gemini_true_live":
             return gemini_true_live_doorbell_events(config, client, control_state, events.handle, door, seconds, speak, all_speakers, force_confirmation, session_id=session_id)
         return doorbell_live_events(config, client, control_state, events.handle, door, seconds, chunk_seconds, speak)
@@ -81,21 +109,45 @@ def main():
 
     def stop(_signum=None, _frame=None):
         STOP_EVENT.set()
+        listener.stop_event.set()
+        control_api.hatch.close()
         server.shutdown()
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
 
     LOGGER.info("Viper Core started. Health page is listening on port 8099.")
+    last_ha_ok = None
     try:
         while not STOP_EVENT.is_set():
             ha_status = client.api_status()
-            dependency_status = client.dependency_status(REQUIRED_ENTITY_IDS) if ha_status.get("ok") else {
+            required = []
+            for entity in REQUIRED_ENTITY_IDS:
+                feature = "hvac" if entity.startswith("climate.") else "fridge" if "door" in entity else "ice_maker"
+                if control_state.feature_enabled(feature):
+                    required.append(entity)
+            with control_state._lock:
+                settings = dict(control_state.state.get("settings", {}))
+            for door in ("front", "back"):
+                if door == "front" or settings.get("back_door_enabled"):
+                    required.extend(settings[key] for key in (f"{door}_door_trigger", f"{door}_door_camera_entity") if settings.get(key) and (key.endswith("_trigger") or settings.get(f"{door}_door_video_source") == "ring_native"))
+                    if settings.get(f"{door}_door_video_source") != "ring_native" and settings.get(f"{door}_door_live_stream_switch"):
+                        required.append(settings[f"{door}_door_live_stream_switch"])
+                    if ((settings.get("doorbell_motion_enabled")
+                            or settings.get(f"{door}_door_motion_descriptions_enabled")
+                            or settings.get(f"{door}_door_gpt_live_motion_enabled")
+                            or str(settings.get(f"{door}_door_motion_mode") or "off").strip().lower() not in {"", "off"})
+                            and settings.get(f"{door}_door_motion_trigger")):
+                        required.append(settings[f"{door}_door_motion_trigger"])
+            dependency_status = client.dependency_status(required) if ha_status.get("ok") else {
                 "ok": False,
                 "message": "Skipped because Home Assistant API is not ready.",
                 "entities": {},
             }
             state["home_assistant"] = ha_status
+            state["matterbridge"] = bridge_status(config) if control_state.feature_enabled("matterbridge") else {}
+            if ha_status.get("ok") and control_state.feature_enabled("fridge"):
+                events._fridge_stale_status()
             state["dependencies"] = dependency_status
             state["devices"] = control_api.device_status() if ha_status.get("ok") else {
                 "ok": False,
@@ -107,13 +159,18 @@ def main():
             }
             state["ok"] = bool(ha_status.get("ok") and dependency_status.get("ok"))
             if ha_status.get("ok"):
-                LOGGER.info("Home Assistant API reachable in %sms.", ha_status.get("latency_ms"))
+                if last_ha_ok is not True:
+                    LOGGER.info("Home Assistant API reachable in %sms.", ha_status.get("latency_ms"))
+                else:
+                    LOGGER.debug("Home Assistant API reachable in %sms.", ha_status.get("latency_ms"))
                 if not dependency_status.get("ok"):
                     LOGGER.warning("Viper Core dependency check failed: %s", dependency_status.get("message"))
             else:
                 LOGGER.warning("Home Assistant API check failed: %s", ha_status.get("message"))
+            last_ha_ok = bool(ha_status.get("ok"))
             STOP_EVENT.wait(config.health_check_seconds)
     finally:
+        listener.stop_event.set()
         server.shutdown()
         LOGGER.info("Viper Core stopped.")
 

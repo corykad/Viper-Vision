@@ -90,11 +90,18 @@ automation:
     triggers:
       - trigger: state
         entity_id:
-          - binary_sensor.refrigerator_fridge_door
-          - binary_sensor.refrigerator_freezer_door
+          - binary_sensor.samsung_refrigerator_tp2x_ref_20k_fridge_door_open
+          - binary_sensor.samsung_refrigerator_tp2x_ref_20k_freezer_door_open
         to:
           - "on"
           - "off"
+    conditions:
+      - condition: template
+        value_template: >
+          {{ trigger.from_state is not none
+             and trigger.from_state.state in ['on', 'off']
+             and trigger.to_state is not none
+             and trigger.to_state.state != trigger.from_state.state }}
     actions:
       - action: rest_command.viper_core_fridge
         data:
@@ -111,15 +118,15 @@ automation:
     conditions:
       - condition: template
         value_template: >
-          {% set fridge_age = (now() - states.binary_sensor.refrigerator_fridge_door.last_changed).total_seconds() if states.binary_sensor.refrigerator_fridge_door is defined else 999999 %}
-          {% set freezer_age = (now() - states.binary_sensor.refrigerator_freezer_door.last_changed).total_seconds() if states.binary_sensor.refrigerator_freezer_door is defined else 999999 %}
+          {% set fridge_age = (now() - states.binary_sensor.samsung_refrigerator_tp2x_ref_20k_fridge_door_open.last_changed).total_seconds() if states.binary_sensor.samsung_refrigerator_tp2x_ref_20k_fridge_door_open is defined else 999999 %}
+          {% set freezer_age = (now() - states.binary_sensor.samsung_refrigerator_tp2x_ref_20k_freezer_door_open.last_changed).total_seconds() if states.binary_sensor.samsung_refrigerator_tp2x_ref_20k_freezer_door_open is defined else 999999 %}
           {{ [fridge_age, freezer_age] | min > 2700 }}
     actions:
       - action: rest_command.viper_core_fridge
         data:
           appliance: "refrigerator"
           state: "stale_check"
-          entity_id: "binary_sensor.refrigerator_fridge_door,binary_sensor.refrigerator_freezer_door"
+          entity_id: "binary_sensor.samsung_refrigerator_tp2x_ref_20k_fridge_door_open,binary_sensor.samsung_refrigerator_tp2x_ref_20k_freezer_door_open"
 
   - id: viper_core_heat_pump_availability_router
     alias: "Viper Core: Heat Pump Availability Router"
@@ -178,11 +185,16 @@ automation:
           - "zone_cleaning"
           - "segment_cleaning"
           - "mapping"
+          - "patrol"
           - "robot_status_mopping"
           - "clean_mop_cleaning"
           - "clean_mop_mopping"
           - "segment_mopping"
+          - "segment_clean_mop_cleaning"
+          - "segment_clean_mop_mopping"
           - "zoned_mopping"
+          - "zoned_clean_mop_cleaning"
+          - "zoned_clean_mop_mopping"
         for:
           seconds: 1
         id: departure
@@ -191,6 +203,7 @@ automation:
         to:
           - "washing_mop"
           - "washing_the_mop"
+          - "washing_the_mop_2"
           - "back_to_dock_washing_duster"
         for:
           seconds: 2
@@ -211,7 +224,11 @@ automation:
           - "returning"
           - "returning_home"
           - "docking"
+          - "going_to_target"
           - "going_to_wash_the_mop"
+          - "attaching_the_mop"
+          - "detaching_the_mop"
+          - "air_drying_stopping"
         for:
           seconds: 2
         id: returning
@@ -231,6 +248,7 @@ automation:
           - "paused"
           - "remote_control_active"
           - "manual_mode"
+          - "in_call"
           - "locked"
         for:
           seconds: 2
@@ -241,7 +259,10 @@ automation:
           - "charger_disconnected"
           - "charging_problem"
           - "error"
+          - "shutting_down"
+          - "updating"
           - "device_offline"
+          - "egg_attack"
         for:
           seconds: 2
         id: status_update
@@ -274,7 +295,7 @@ automation:
     mode: restart
     triggers:
       - trigger: state
-        entity_id: switch.refrigerator_cubed_ice
+        entity_id: switch.samsung_refrigerator_tp2x_ref_20k_ice_maker_enabled
         to: "on"
         for:
           seconds: 5
@@ -290,14 +311,17 @@ automation:
     actions:
       - action: switch.turn_off
         target:
-          entity_id: switch.refrigerator_cubed_ice
+          entity_id: switch.samsung_refrigerator_tp2x_ref_20k_ice_maker_enabled
+      - wait_template: "{{ is_state('switch.samsung_refrigerator_tp2x_ref_20k_ice_maker_enabled', 'off') }}"
+        timeout: "00:00:20"
+        continue_on_timeout: false
       - action: counter.increment
         target:
           entity_id: counter.ice_usage_counter
       - action: rest_command.viper_core_ice_maker
         data:
           action: "ice_dispensed_counter_{{ next_ice_count }}"
-          entity_id: switch.refrigerator_cubed_ice
+          entity_id: switch.samsung_refrigerator_tp2x_ref_20k_ice_maker_enabled
 
   - id: viper_core_ice_maker_turn_on_when_empty
     alias: "Viper Core: Ice Maker Turn On When Empty"
@@ -319,11 +343,11 @@ automation:
           entity_id: input_boolean.ice_maker_auto_refill_running
       - action: switch.turn_on
         target:
-          entity_id: switch.refrigerator_cubed_ice
+          entity_id: switch.samsung_refrigerator_tp2x_ref_20k_ice_maker_enabled
       - action: rest_command.viper_core_ice_maker
         data:
           action: "auto_refill_started"
-          entity_id: switch.refrigerator_cubed_ice
+          entity_id: switch.samsung_refrigerator_tp2x_ref_20k_ice_maker_enabled
 
   - id: viper_core_ice_maker_fill_and_reset
     alias: "Viper Core: Ice Maker Fill and Reset"
@@ -340,11 +364,11 @@ automation:
         state: "on"
       - action: switch.turn_off
         target:
-          entity_id: switch.refrigerator_cubed_ice
+          entity_id: switch.samsung_refrigerator_tp2x_ref_20k_ice_maker_enabled
       - delay: "00:00:05"
       - action: switch.turn_off
         target:
-          entity_id: switch.refrigerator_cubed_ice
+          entity_id: switch.samsung_refrigerator_tp2x_ref_20k_ice_maker_enabled
       - action: input_boolean.turn_off
         target:
           entity_id: input_boolean.ice_maker_auto_refill_running
@@ -354,4 +378,4 @@ automation:
       - action: rest_command.viper_core_ice_maker
         data:
           action: "auto_refill_complete_counter_reset"
-          entity_id: switch.refrigerator_cubed_ice
+          entity_id: switch.samsung_refrigerator_tp2x_ref_20k_ice_maker_enabled
