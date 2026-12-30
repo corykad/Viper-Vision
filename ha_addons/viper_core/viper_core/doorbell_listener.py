@@ -42,9 +42,12 @@ def doorbell_transition(data, settings):
                 or settings.get(f"{door}_door_motion_descriptions_enabled")
                 or settings.get(f"{door}_door_gpt_live_motion_enabled")
                 or str(settings.get(f"{door}_door_motion_mode") or "off").strip().lower() not in {"", "off"})
-                and entity.startswith("event.")
                 and entity == settings.get(f"{door}_door_motion_trigger")):
-            return {"door": door, "action": "motion", "entity_id": entity, "source": "ha_listener", "motion_id": after}
+            if entity.startswith("binary_sensor.") and after != "on":
+                continue
+            if entity.startswith(("event.", "binary_sensor.")):
+                motion_id = after if entity.startswith("event.") else str(new.get("last_changed") or new.get("last_updated") or int(time.time()))
+                return {"door": door, "action": "motion", "entity_id": entity, "source": "ha_listener", "motion_id": motion_id}
     return None
 
 

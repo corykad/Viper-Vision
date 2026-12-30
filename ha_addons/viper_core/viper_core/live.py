@@ -1946,6 +1946,7 @@ class _ProgressiveTurnMP3Stream:
         self.started = time.monotonic()
         self.last_pcm_at = self.started
         self.first_chunk_seconds = None
+        self.pcm_bytes_written = 0
         command = [
             "ffmpeg",
             "-hide_banner",
@@ -1999,10 +2000,24 @@ class _ProgressiveTurnMP3Stream:
             try:
                 self.process.stdin.write(pcm_bytes)
                 self.process.stdin.flush()
+                self.pcm_bytes_written += len(pcm_bytes)
                 if is_speech:
                     self.last_pcm_at = time.monotonic()
             except (BrokenPipeError, OSError):
                 self._closed_input = True
+
+    def duration_seconds(self):
+        return self.pcm_bytes_written / 48000.0
+
+    def wait_until_finished(self, timeout=15.0):
+        deadline = time.monotonic() + timeout
+        with self._condition:
+            while not self._finished:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._condition.wait(remaining)
+            return True
 
     def _guard_underrun(self):
         # Feed tiny 20ms silence frames only if WebRTC stalls >120ms mid-turn so Sonos never under-runs.
@@ -2098,6 +2113,14 @@ class _StreamingTurnSpeakerPlayer:
         self._active_stream = None
         self._turn_count = 0
         self.played = 0
+        self._dispatch_queue = queue.Queue()
+        self._last_turn_info = None
+        self._dispatch_thread = threading.Thread(
+            target=self._dispatch_worker,
+            name=f"openai-live-dispatch-{session_id or 'session'}",
+            daemon=True,
+        )
+        self._dispatch_thread.start()
 
     def add(self, pcm_bytes):
         if not pcm_bytes:
@@ -2150,17 +2173,14 @@ class _StreamingTurnSpeakerPlayer:
                     self._in_speech = False
                     self._quiet_bytes = 0
         if dispatch_stream is not None:
-            threading.Thread(
-                target=self._dispatch_turn,
-                args=(dispatch_stream,),
-                name=f"openai-live-dispatch-{dispatch_stream.turn_id}",
-                daemon=True,
-            ).start()
+            self._dispatch_queue.put(dispatch_stream)
 
     def _open_turn_locked(self, initial_pcm):
         self._turn_count += 1
-        turn_id = f"{self.session_id}-t{self._turn_count}-{int(time.time() * 1000)}"
+        turn_num = self._turn_count
+        turn_id = f"{self.session_id}-t{turn_num}-{int(time.time() * 1000)}"
         stream = _ProgressiveTurnMP3Stream(turn_id)
+        stream.turn_num = turn_num
         with _LIVE_TURN_STREAMS_LOCK:
             _LIVE_TURN_STREAMS[turn_id] = stream
         timer = threading.Timer(120, _remove_live_turn_stream, args=(turn_id,))
@@ -2170,9 +2190,54 @@ class _StreamingTurnSpeakerPlayer:
         self._active_stream = stream
         return stream
 
+    def _dispatch_worker(self):
+        while True:
+            stream = self._dispatch_queue.get()
+            if stream is None:
+                return
+            try:
+                self._dispatch_turn(stream)
+            except Exception as exc:
+                LOGGER.warning("OpenAI Live turn dispatch error: %s", exc)
+
+    def _wait_for_previous_turn(self):
+        prev = self._last_turn_info
+        if not prev:
+            return
+        prev_stream, dispatched_at, sonos_targets, ha_targets = prev
+        prev_stream.wait_until_finished(timeout=15.0)
+        duration = max(0.5, prev_stream.duration_seconds())
+        if sonos_targets:
+            from . import events
+            # Let Sonos enter TRANSITIONING/PLAYING before polling for STOPPED.
+            min_settle = dispatched_at + min(2.0, max(0.5, duration * 0.5))
+            now = time.monotonic()
+            if now < min_settle:
+                time.sleep(min_settle - now)
+            deadline = min(dispatched_at + duration + 6.5, time.monotonic() + 18.0)
+            while time.monotonic() < deadline:
+                all_done = True
+                for host in sonos_targets:
+                    try:
+                        state = events._sonos_transport_state(host, timeout=1.5)
+                    except Exception:
+                        state = ""
+                    if state and state not in ("STOPPED", "PAUSED_PLAYBACK", "NO_MEDIA_PRESENT"):
+                        all_done = False
+                        break
+                if all_done:
+                    break
+                time.sleep(0.25)
+        elif ha_targets:
+            deadline = min(dispatched_at + duration + 1.5, time.monotonic() + 15.0)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+
     def _dispatch_turn(self, stream):
         if not stream.wait_for_audio(timeout=4.0):
             return
+        self._wait_for_previous_turn()
         base = _speaker_media_base_url(self.effective_config)
         if not base or not self.control_state:
             return
@@ -2203,11 +2268,13 @@ class _StreamingTurnSpeakerPlayer:
             except Exception as exc:
                 LOGGER.warning("OpenAI Live turn stream failed for Sonos %s: %s", target, exc)
 
-        for target in targets.get("sonos", []):
+        sonos_targets = list(targets.get("sonos", []))
+        ha_targets = list(targets.get("ha", []))
+        for target in sonos_targets:
             thread = threading.Thread(target=send_sonos, args=(target,), name=f"live-turn-sonos-{target}", daemon=True)
             thread.start()
             workers.append(thread)
-        for target in targets.get("ha", []):
+        for target in ha_targets:
             thread = threading.Thread(target=send_ha, args=(target,), name=f"live-turn-ha-{target}", daemon=True)
             thread.start()
             workers.append(thread)
@@ -2215,10 +2282,14 @@ class _StreamingTurnSpeakerPlayer:
             thread.join(timeout=4.0)
         count = sent[0]
         self.played += count
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        message = f"Started progressive live speech turn {self._turn_count} on {count} speaker target(s) in {elapsed_ms}ms."
+        dispatched_at = time.monotonic()
+        if count:
+            self._last_turn_info = (stream, dispatched_at, sonos_targets, ha_targets)
+        turn_num = getattr(stream, "turn_num", self._turn_count)
+        elapsed_ms = int((dispatched_at - started) * 1000)
+        message = f"Started progressive live speech turn {turn_num} on {count} speaker target(s) in {elapsed_ms}ms."
         LOGGER.info("%s URL=%s", message, url)
-        _update_live_session(self.session_id, speaker_chunks=self._turn_count, last_speaker_result=message)
+        _update_live_session(self.session_id, speaker_chunks=turn_num, last_speaker_result=message)
         self.item_queue.put({
             "event": "speaker_audio",
             "message": message,
@@ -2242,10 +2313,11 @@ class _StreamingTurnSpeakerPlayer:
             self._in_speech = False
             self._quiet_bytes = 0
         if dispatch_stream is not None:
-            self._dispatch_turn(dispatch_stream)
+            self._dispatch_queue.put(dispatch_stream)
 
     def close(self):
         self._finish_active_turn()
+        self._dispatch_queue.put(None)
 
 
 class _UtteranceSpeakerPlayer:

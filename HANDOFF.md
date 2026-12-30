@@ -1,5 +1,35 @@
 # Handoff
 
+## One-Button "Check My Setup" Self-Check & Plug-and-Play Defaults (`0.4.61`)
+
+- **Changes (`0.4.61`):**
+  - Added **Check My Setup** button on Doorbells (`POST /ui/doorbell/self-check`, `GET /api/doorbell/self-check` in `events.py`, `health_server.py`, `web_ui.py`) that checks Home Assistant connectivity, camera availability, Ring battery levels (`< 15%` warning), stale `event.*_motion` triggers (`>= 14` days warning), enabled doorbell speakers, and required AI/Pushover keys (without exposing any secrets) and announces results in plain English.
+  - Updated fresh-install default `openai_live_focus` to **`detailed_blind`** (`control.py`, alongside `gemini_vision_model = "gemini-4-hydrogen"`).
+- **Verification:** `pytest -q tests/test_gpt_live_motion.py tests/test_openai_live.py tests/test_ring_auto_agent.py`: **53 passed, 16 subtests passed**. Deployed `0.4.61` to Home Assistant Green and live-verified `/ready` (`0.4.61`), `/?page=doorbells`, and `/api/doorbell/self-check`.
+
+## Video Quality Upgrades: 10fps 1080p, Night Enhancement & Best-Frame Snapshots (`0.4.60`)
+
+- **Changes (`0.4.60`):**
+  1. **Higher per-frame bitrate (`10 FPS` at `1920 × 1080` on PC):** Lowered PC worker target FPS from `15` → **`10 FPS`** (`scripts/pc_live_worker.py`, `scripts/install_pc_live_worker.ps1`) so VP8 allocates ~1.5× more bits per 1080p frame for sharper motion clarity.
+  2. **Automatic night-vision enhancement (PC worker only):** Added `_enhance_night_frame` (`openai_live.py`, enabled via `enhance_video=True` on PC worker only; disabled on Green) which applies `ImageOps.autocontrast` + gentle `UnsharpMask` automatically on dark/low-contrast frames while leaving bright daytime video untouched.
+  3. **Best-frame Pushover snapshot scoring (PC + Green):** Added `_score_snapshot_frame` (`openai_live.py`), sampling candidates every ~1s and scoring sharpness (`FIND_EDGES`) + scene activity delta + speech bonus so Pushover always receives the clearest active frame from the session.
+- **Verification:** `pytest -q tests/test_openai_live.py tests/test_gpt_live_motion.py`: **30 passed** (including `test_best_frame_snapshot_scoring_prefers_sharp_active_frame`). Deployed `0.4.60` to Home Assistant Green, restarted `ViperPCLiveWorker`, verified `/ready` (`200 OK`, `0.4.60`), `0.0.0.0:8767 Listen`, and `100.96.109.120:8767 open` from Green.
+
+## GPT Live Prompt Editor & Natural Sighted-Friend Preset (`0.4.58`–`0.4.59`)
+
+- **Change (`0.4.58`–`0.4.59`):** Added a **GPT Live Prompt Editor** inside **Doorbells → When Motion Happens → GPT Live Motion Options** matching the still-image Prompt Editor pattern (`control.py`, `openai_live.py`, `openai_live_parent.py`, `openai_live_worker.py`, `scripts/pc_live_worker.py`, `web_ui.py`):
+  - Added and refined **`detailed_blind`** (*Detailed & Clear (Recommended)*) to speak like a natural sighted friend (1–2 natural sentences with headcount, adults/kids, clothing/items, what they're doing, summarizing speech naturally instead of quoting every word verbatim unless specific details like a name/company/message matter, updating on genuine changes, and describing light/dark tones honestly at night).
+  - Added **`custom`** prompt style + collapsible accessible `<textarea id="openai_live_custom_prompt">` (up to 1200 chars, auto-shown when `Custom` is selected).
+- **Verification:** `pytest -q tests/test_openai_live.py tests/test_gpt_live_motion.py`: **29 passed**. Deployed `0.4.59` to Home Assistant Green, restarted `ViperPCLiveWorker`, verified `/ready` (`200 OK`, `0.4.59`), and `openai_live_focus = detailed_blind` is active.
+
+## Ring-MQTT `binary_sensor.*_motion` Trigger Support (`0.4.56`)
+
+- **Root cause of missed 1:31 PM front-door motion:** Home Assistant's built-in Ring integration (`event.front_door_motion` / `event.back_door_motion`) stopped receiving FCM cloud push updates (`FcmPushClient`) back in October (`2026-10-28`), while Ring-MQTT (`binary_sensor.front_door_motion` / `binary_sensor.back_door_motion`) fired immediately at 1:31:14 PM.
+- **Fix (`0.4.56`, preserving `0.4.55` JAWS recovery work):**
+  - Updated `doorbell_listener.py::doorbell_transition` and `control.py` to support `binary_sensor.*_motion` (`off` → `on`, using `last_changed` as `motion_id`).
+  - Added `test_listener_supports_binary_sensor_motion_trigger` in `tests/test_gpt_live_motion.py` (`42 passed, 16 subtests passed`).
+  - Deployed `0.4.56` → `0.4.57` to Home Assistant Green (`/ready` `200 OK`, `doorbell_listener` `connected`) and switched all 4 live triggers to Ring-MQTT: `binary_sensor.front_door_motion`, `binary_sensor.back_door_motion`, `binary_sensor.front_door_ding`, and `binary_sensor.back_door_ding`.
+
 ## Zero-Buffer ffmpeg MP3 & 100ms Dispatch (`0.4.53`)
 
 - **Change (`0.4.53`):** Eliminated ~2s of `ffmpeg` input/VBV buffering inside `_ProgressiveTurnMP3Stream` (`live.py`) by adding `-fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0`, removing `-minrate/-maxrate/-bufsize` VBV lookahead (keeping `-codec:a libmp3lame -b:a 320k -write_xing 0 -flush_packets 1`), and lowering `PRE_ROLL_BYTES` / `START_DISPATCH_BYTES` to `4800` (100ms each).

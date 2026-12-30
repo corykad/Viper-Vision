@@ -151,7 +151,7 @@ async def _run_pc_worker_async(pc_url, pc_token, request, key, ha_client, contro
 
 def run(config, ha_client, control_state, door, seconds, speak, all_speakers,
         force_confirmation, voice, session_id, item_queue, command_queue, live,
-        *, first_frame_timeout=None, max_session_seconds=None, focus=None, early_stop_seconds=None):
+        *, first_frame_timeout=None, max_session_seconds=None, focus=None, early_stop_seconds=None, custom_prompt=None):
     from .openai_live import VOICES
     if voice not in VOICES:
         raise ValueError('Choose a supported OpenAI Live voice.')
@@ -166,6 +166,7 @@ def run(config, ha_client, control_state, door, seconds, speak, all_speakers,
                'force_confirmation': bool(force_confirmation), 'session_id': session_id,
                'first_frame_timeout': first_frame_timeout, 'max_session_seconds': max_session_seconds,
                'focus': str(focus or getattr(config, 'openai_live_focus', 'balanced') or 'balanced'),
+               'custom_prompt': str(custom_prompt if custom_prompt is not None else (getattr(config, 'openai_live_custom_prompt', '') or '')),
                'early_stop_seconds': int(early_stop_seconds if early_stop_seconds is not None else (getattr(config, 'openai_live_early_stop_seconds', 0) or 0))}
     parent_budget = (max_session_seconds if max_session_seconds else (seconds + 60)) + 20
 

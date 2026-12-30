@@ -50,8 +50,9 @@ def _load_config():
         "auth_token": str(data.get("auth_token") or "").strip(),
         "ha_url": str(data.get("ha_url") or "ws://192.168.4.36:8123/api/websocket").strip(),
         "ha_token": str(data.get("ha_token") or "").strip(),
-        "video_fps": float(data.get("video_fps") or 15.0),
+        "video_fps": float(data.get("video_fps") or 10.0),
         "video_max_width": int(data.get("video_max_width") or 1920),
+        "enhance_video": bool(data.get("enhance_video", True)),
     }
 
 
@@ -160,9 +161,11 @@ async def handle_client(websocket):
             first_frame_timeout=request.get("first_frame_timeout"),
             max_session_seconds=request.get("max_session_seconds"),
             focus=request.get("focus") or "balanced",
+            custom_prompt=request.get("custom_prompt") or "",
             early_stop_seconds=request.get("early_stop_seconds") or 0,
             video_fps=cfg["video_fps"],
             video_max_width=cfg["video_max_width"],
+            enhance_video=cfg["enhance_video"],
         )
         await outgoing.put({"type": "finished"})
     except Exception as exc:

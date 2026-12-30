@@ -145,8 +145,8 @@ async def stream(url, token, entity_id, seconds, on_frame, fps=1):
         raise CameraError(f"Timed out waiting for live video (stage: {progress['stage']}, decoded: {progress.get('decoded', 0)}).") from None
 
 
-async def stream_video_track(url, token, entity_id, seconds, on_video, stop_event=None):
-    """Deliver decoded video frames without JPEG conversion over one Ring session."""
+async def stream_video_track(url, token, entity_id, seconds, on_video, stop_event=None, on_audio=None):
+    """Deliver decoded video frames (and optional audio frames) over one Ring session."""
     if not entity_id.startswith("camera."):
         raise CameraError("Choose a camera entity.")
     seconds = max(1, min(120, int(seconds)))
@@ -154,7 +154,7 @@ async def stream_video_track(url, token, entity_id, seconds, on_video, stop_even
     try:
         async with asyncio.timeout(seconds + 40):
             return await _capture(url, token, entity_id, progress, duration=seconds,
-                                  on_video_frame=on_video, stop_event=stop_event)
+                                  on_video_frame=on_video, on_audio_frame=on_audio, stop_event=stop_event)
     except TimeoutError:
         raise CameraError(f"Timed out waiting for live video (stage: {progress['stage']}, decoded: {progress.get('decoded', 0)}).") from None
 
@@ -232,7 +232,7 @@ async def _capture(url, token, entity_id, progress, duration=None, on_frame=None
                    talk_audio_path=None, collect_audio=False, conversation=None, max_turns=3,
                    live_stt_key="", voice_settings=None, eleven_agent_url="",
                    vision_key="", vision_model="gemini-4-hydrogen", stop_event=None,
-                   visual_context_provider=None, on_video_frame=None):
+                   visual_context_provider=None, on_video_frame=None, on_audio_frame=None):
     from aiortc import RTCBundlePolicy, RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
     from aiortc.sdp import SessionDescription, candidate_from_sdp, candidate_to_sdp
     if talk_audio_path:
@@ -471,7 +471,7 @@ async def _capture(url, token, entity_id, progress, duration=None, on_frame=None
             def on_track(track):
                 if track.kind == "video":
                     tasks.append(asyncio.create_task(receive_video(track)))
-                elif track.kind == "audio" and (talk_audio_path or collect_audio or conversation or eleven_agent_url):
+                elif track.kind == "audio" and (talk_audio_path or collect_audio or conversation or eleven_agent_url or on_audio_frame):
                     async def receive_audio():
                         nonlocal received_audio_frames, audio_receive_error, listening, stt
                         nonlocal agent_voice_at, agent_speech_active
@@ -484,7 +484,9 @@ async def _capture(url, token, entity_id, progress, duration=None, on_frame=None
                                 frame = await track.recv()
                                 received_audio_frames += 1
                                 audio_ready.set() if (conversation or eleven_agent_url) else None
-                                if collect_audio:
+                                if on_audio_frame:
+                                    await on_audio_frame(frame)
+                                elif collect_audio:
                                     for output in resampler.resample(frame):
                                         if sum(map(len, audio_chunks)) < 500_000:
                                             audio_chunks.append(bytes(output.planes[0])[: output.samples * 2])

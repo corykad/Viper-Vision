@@ -348,6 +348,7 @@ class ControlState:
                 "openai_live_motion_cooldown_seconds": int(settings.get("openai_live_motion_cooldown_seconds") or 90),
                 "openai_live_pushover_summary_enabled": bool(settings.get("openai_live_pushover_summary_enabled", False)),
                 "openai_live_focus": str(settings.get("openai_live_focus") or "balanced").strip().lower(),
+                "openai_live_custom_prompt": str(settings.get("openai_live_custom_prompt") or "").strip(),
                 "openai_live_early_stop_seconds": int(settings.get("openai_live_early_stop_seconds") or 0),
                 "motion_quiet_hours_enabled": bool(settings.get("motion_quiet_hours_enabled", False)),
                 "motion_quiet_start_hour": int(settings.get("motion_quiet_start_hour") if settings.get("motion_quiet_start_hour") is not None else 22),
@@ -562,13 +563,13 @@ class ControlState:
             trigger = str(proposed.get(f"{door}_door_trigger") or "").strip()
             if camera and (not camera.startswith("camera.") or not camera.endswith("_live_view")):
                 raise ValueError(f"Select a Ring live-view camera for the {door} door.")
-            if trigger and (not trigger.startswith("event.") or not trigger.endswith("_ding")):
-                raise ValueError(f"Select a Ring ding event for the {door} door.")
+            if trigger and (not trigger.startswith(("event.", "binary_sensor.")) or not trigger.endswith("_ding")):
+                raise ValueError(f"Select a Ring ding event or binary sensor for the {door} door.")
             if _payload_bool(proposed.get("doorbell_listener_enabled")) and (not camera or not trigger):
                 raise ValueError(f"Select a Ring live-view camera and ding event for the {door} door before enabling automatic alerts.")
             motion = str(proposed.get(f"{door}_door_motion_trigger") or "").strip()
-            if motion and (not motion.startswith("event.") or not motion.endswith("_motion")):
-                raise ValueError(f"Select a Ring motion event for the {door} door.")
+            if motion and (not motion.startswith(("event.", "binary_sensor.")) or not motion.endswith("_motion")):
+                raise ValueError(f"Select a Ring motion event or binary sensor for the {door} door.")
             if _payload_bool(proposed.get("doorbell_motion_enabled")) and not motion:
                 raise ValueError(f"Select a Ring motion event for the {door} door before enabling motion alerts.")
             if _payload_bool(proposed.get(f"{door}_door_motion_descriptions_enabled")):
@@ -623,7 +624,9 @@ class ControlState:
             settings["openai_live_pushover_summary_enabled"] = _payload_bool(payload.get("openai_live_pushover_summary_enabled"))
         if "openai_live_focus" in payload:
             focus = str(payload.get("openai_live_focus") or "balanced").strip().lower()
-            settings["openai_live_focus"] = focus if focus in {"balanced", "people_packages", "deliveries", "security"} else "balanced"
+            settings["openai_live_focus"] = focus if focus in {"detailed_blind", "balanced", "people_packages", "deliveries", "security", "custom"} else "balanced"
+        if "openai_live_custom_prompt" in payload:
+            settings["openai_live_custom_prompt"] = str(payload.get("openai_live_custom_prompt") or "").strip()[:1200]
         if "motion_quiet_hours_enabled" in payload:
             settings["motion_quiet_hours_enabled"] = _payload_bool(payload.get("motion_quiet_hours_enabled"))
         if "gemini_tts_voice" in payload:
@@ -839,7 +842,8 @@ class ControlState:
                 "openai_live_motion_seconds": 15,
                 "openai_live_motion_cooldown_seconds": 90,
                 "openai_live_pushover_summary_enabled": False,
-                "openai_live_focus": "balanced",
+                "openai_live_focus": "detailed_blind",
+                "openai_live_custom_prompt": "",
                 "openai_live_early_stop_seconds": 0,
                 "motion_quiet_hours_enabled": False,
                 "motion_quiet_start_hour": 22,

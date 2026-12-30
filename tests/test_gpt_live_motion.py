@@ -120,6 +120,36 @@ class GptLiveMotionTests(unittest.TestCase):
             "motion_id": "2026-12-27T16:05:00+00:00",
         })
 
+    def test_listener_supports_binary_sensor_motion_trigger(self):
+        self.controls.set_settings({"front_door_motion_trigger": "binary_sensor.front_door_motion"})
+        self.assertEqual(
+            self.controls.state["settings"]["front_door_motion_trigger"],
+            "binary_sensor.front_door_motion",
+        )
+        settings = {
+            "front_door_motion_mode": "gpt_live",
+            "front_door_gpt_live_motion_enabled": True,
+            "front_door_motion_trigger": "binary_sensor.front_door_motion",
+        }
+        on_event = doorbell_transition({
+            "entity_id": "binary_sensor.front_door_motion",
+            "old_state": {"state": "off"},
+            "new_state": {"state": "on", "last_changed": "2026-12-28T18:31:14+00:00"},
+        }, settings)
+        self.assertEqual(on_event, {
+            "door": "front",
+            "action": "motion",
+            "entity_id": "binary_sensor.front_door_motion",
+            "source": "ha_listener",
+            "motion_id": "2026-12-28T18:31:14+00:00",
+        })
+        off_event = doorbell_transition({
+            "entity_id": "binary_sensor.front_door_motion",
+            "old_state": {"state": "on"},
+            "new_state": {"state": "off", "last_changed": "2026-12-28T18:34:17+00:00"},
+        }, settings)
+        self.assertIsNone(off_event)
+
     def test_disabled_door_does_not_start_gpt_live_motion(self):
         self.controls.set_armed(False)
         with patch("viper_core.events.threading.Thread") as thread_mock:
@@ -632,6 +662,43 @@ class GptLiveMotionTests(unittest.TestCase):
         self.assertIn("attachment_base64=ZmFrZWpwZWc", sent["body"])
         self.assertIn("attachment_type=image%2Fjpeg", sent["body"])
 
+    def test_doorbell_self_check_detects_stale_motion_and_low_battery(self):
+        self.controls.set_settings({
+            "front_door_motion_mode": "gpt_live",
+            "front_door_motion_trigger": "event.front_door_motion",
+            "back_door_motion_trigger": "binary_sensor.back_door_motion",
+        })
+        self.ha.get_states.return_value = [
+            {"entity_id": "camera.front_door_live_view", "state": "idle"},
+            {"entity_id": "camera.back_door_live_view", "state": "idle"},
+            {"entity_id": "sensor.front_door_battery", "state": "5"},
+            {"entity_id": "sensor.back_door_battery", "state": "98"},
+            {"entity_id": "event.front_door_motion", "state": "2026-10-28T18:27:04+00:00"},
+            {"entity_id": "binary_sensor.back_door_motion", "state": "off"},
+            {"entity_id": "event.front_door_ding", "state": "2026-12-28T18:00:00+00:00"},
+            {"entity_id": "event.back_door_ding", "state": "2026-12-28T18:00:00+00:00"},
+        ]
+        res = self.processor.handle("doorbell_self_check", {})
+        self.assertFalse(res["ok"])
+        self.assertIn("low (5%)", res["message"])
+        self.assertIn("has not updated in", res["message"])
+
+        # Switch to healthy battery + Ring-MQTT binary_sensor -> passes cleanly
+        self.controls.set_settings({"front_door_motion_trigger": "binary_sensor.front_door_motion"})
+        self.ha.get_states.return_value = [
+            {"entity_id": "camera.front_door_live_view", "state": "idle"},
+            {"entity_id": "camera.back_door_live_view", "state": "idle"},
+            {"entity_id": "sensor.front_door_battery", "state": "99"},
+            {"entity_id": "sensor.back_door_battery", "state": "100"},
+            {"entity_id": "binary_sensor.front_door_motion", "state": "off"},
+            {"entity_id": "binary_sensor.back_door_motion", "state": "off"},
+            {"entity_id": "event.front_door_ding", "state": "2026-12-28T18:00:00+00:00"},
+            {"entity_id": "event.back_door_ding", "state": "2026-12-28T18:00:00+00:00"},
+        ]
+        ok_res = self.processor.handle("doorbell_self_check", {})
+        self.assertTrue(ok_res["ok"])
+        self.assertIn("Setup check passed", ok_res["message"])
+
     def test_doorbells_ui_exposes_accessible_gpt_live_motion_controls(self):
         api = ControlApi(self.controls, self.ha)
         api.events = self.processor
@@ -653,6 +720,8 @@ class GptLiveMotionTests(unittest.TestCase):
         self.assertIn('for="openai_live_motion_seconds"', html)
         self.assertIn('id="openai_live_motion_seconds"', html)
         self.assertIn('for="openai_live_focus"', html)
+        self.assertIn('for="openai_live_custom_prompt"', html)
+        self.assertIn('Detailed &amp; Clear (Recommended)', html)
         self.assertIn('for="openai_live_early_stop_seconds"', html)
         self.assertIn('for="openai_live_motion_cooldown_seconds"', html)
         self.assertIn('for="openai_live_pushover_summary_enabled"', html)

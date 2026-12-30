@@ -1,9 +1,13 @@
 # Project Status
 
-**Last updated:** 2026-12-27
-**Live Viper Core version on Home Assistant Green:** `0.4.53` (`local_viper_core`, `started`, `watchdog: true`)
+**Last updated:** 2026-12-30
+**Live Viper Core version on Home Assistant Green:** `0.4.61` (`local_viper_core`, `started`, `watchdog: true`)
 
 ## Current State
+- `0.4.61` deployed: added one-button **Check My Setup** self-check (`POST /ui/doorbell/self-check`, `GET /api/doorbell/self-check` detecting low battery, stale Ring `event.*` triggers, missing speakers/keys) and defaulted new installs to `detailed_blind` (`53 passed, 16 subtests passed`; live `/ready` `0.4.61` and `/api/doorbell/self-check` verified).
+- `0.4.60` deployed: upgraded video pipeline with `10 FPS / 1080p` higher per-frame VP8 bitrate on PC, automatic night-vision auto-contrast + sharpening (`enhance_video=True` on PC only), and sharpness/activity-scored best-frame Pushover snapshots (`openai_live.py`, `scripts/pc_live_worker.py`; `30 passed`; live `/ready` `0.4.60` and `100.96.109.120:8767 open` verified).
+- `0.4.59` deployed: refined `detailed_blind` (*Detailed & Clear (Recommended)*) to natural sighted-friend narration that summarizes speech naturally instead of quoting every word verbatim (`29 passed`; PC worker restarted; live `/ready` `0.4.59`; `openai_live_focus = detailed_blind` active).
+- `0.4.57` deployed: added `binary_sensor.*_motion` and `binary_sensor.*_ding` support in `doorbell_listener.py` and `control.py`, and switched all 4 live doorbell triggers from stale built-in Ring `event.*` entities to live Ring-MQTT `binary_sensor.front_door_motion`, `binary_sensor.back_door_motion`, `binary_sensor.front_door_ding`, and `binary_sensor.back_door_ding` (`42 passed, 16 subtests passed`; live `/ready` `0.4.57`, listener `connected`).
 - `0.4.53` deployed and **live-verified by owner on Office Sonos + Entry Way Speaker**: zero-buffer ffmpeg MP3 (`-fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0`) + 100ms dispatch + 1080p/15fps PC offload achieved `first_ring_frame +1.42s` and `0.76s` turn-to-Sonos audio with zero pauses (`front-1798425639182`; `26 passed`; live `/ready` `0.4.53`).
 - `0.4.52` deployed: tightened PC offload fallback timeout to `0.35s` with a 30s offline cache (`openai_live_parent.py`) and lowered Sonos initial spoken dispatch buffer to `200ms` (`live.py`). Verified `26 passed` and live `/ready` `0.4.52`.
 - `0.4.51` deployed: added **1080p / 15 FPS PC GPT Live video offload** (`scripts/pc_live_worker.py` on `corydesktop` at `ws://100.96.109.120:8767/live`, firewalled to Home Assistant Green, Bearer-authenticated) with **automatic fallback to Home Assistant Green (`640px / 5 FPS`)** whenever the PC is off or asleep (PC `first_ring_frame` verified live at `+2.10s` after filtering dead Windows ICE adapters).

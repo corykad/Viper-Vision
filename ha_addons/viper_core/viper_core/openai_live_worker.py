@@ -57,6 +57,7 @@ def main():
             first_frame_timeout=request.get('first_frame_timeout'),
             max_session_seconds=request.get('max_session_seconds'),
             focus=request.get('focus') or 'balanced',
+            custom_prompt=request.get('custom_prompt') or '',
             early_stop_seconds=request.get('early_stop_seconds') or 0))
         emit({'type': 'finished'})
     except Exception as exc:

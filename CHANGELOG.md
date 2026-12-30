@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.61 (2026-12-30) — One-Button "Check My Setup" Self-Check & Plug-and-Play Defaults
+- Added **Check My Setup** (`POST /ui/doorbell/self-check`, `GET /api/doorbell/self-check` in `events.py`, `health_server.py`, `web_ui.py`) checking camera health, low battery, stale Ring `event.*` motion triggers, enabled speakers, and required API keys in plain English, plus defaulted new installs to `openai_live_focus = detailed_blind` (`control.py`). Deployed `0.4.61`.
+
+## 0.4.60 (2026-12-29) — 10fps 1080p Video, Night Enhancement & Best-Frame Pushover Snapshots
+- Tuned PC offload worker to `10 FPS` at `1920 × 1080` for higher per-frame VP8 sharpness (`scripts/pc_live_worker.py`, `scripts/install_pc_live_worker.ps1`).
+- Added automatic night-vision auto-contrast + gentle sharpening (`_enhance_night_frame`, PC worker only) and sharpness/activity-scored best-frame Pushover snapshots (`_score_snapshot_frame`) in `openai_live.py`. Deployed `0.4.60`.
+
+## 0.4.58 (2026-12-29) — GPT Live Prompt Editor & Detailed & Clear Preset
+- Added **GPT Live Prompt Style** (`detailed_blind`, `balanced`, `people_packages`, `deliveries`, `security`, `custom`) and collapsible **GPT Live Custom Prompt** textarea in Doorbells (`control.py`, `openai_live.py`, `openai_live_parent.py`, `openai_live_worker.py`, `scripts/pc_live_worker.py`, `web_ui.py`), mirroring the still-image Prompt Editor. Deployed `0.4.58` and restarted PC offload worker.
+
+## 0.4.56–0.4.57 (2026-12-28) — Ring-MQTT `binary_sensor.*` Motion & Ding Trigger Support
+- Added `binary_sensor.*_motion` and `binary_sensor.*_ding` support in `doorbell_listener.py` and `control.py` and switched all 4 live triggers from stale built-in Ring `event.*` entities to live Ring-MQTT binary sensors. Deployed `0.4.57`.
+
 ## 0.4.53 (2026-12-27) — Zero-Buffer ffmpeg MP3 & 100ms Sonos Dispatch
 - Added `-fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0` and removed `-bufsize 320k` VBV lookahead in `_ProgressiveTurnMP3Stream` (`live.py`), plus lowered `PRE_ROLL_BYTES` and `START_DISPATCH_BYTES` to `100ms` to eliminate ~2s of ffmpeg startup buffering. Deployed `0.4.53`.
 

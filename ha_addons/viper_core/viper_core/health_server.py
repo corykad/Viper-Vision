@@ -104,6 +104,9 @@ class HealthServer:
                     door = path.rsplit("/", 1)[-1]
                     self._send_sse(live_handler(door, query))
                     return
+                if path == "/api/doorbell/self-check" and event_handler:
+                    self._send_json(event_handler("doorbell_self_check", {}))
+                    return
                 if path.startswith("/doorbell/session/"):
                     session_id = unquote(path.rsplit("/", 1)[-1])
                     self._send_html(_doorbell_session_page(session_id))
@@ -712,6 +715,8 @@ def _ui_action(path, payload, control_handler, event_handler):
         return event_handler("fridge", {"appliance": "freezer", "state": "closed"})
     if path == "/ui/test/live-audio-relay" and event_handler:
         return event_handler("live_audio_relay_test", payload)
+    if path == "/ui/doorbell/self-check" and event_handler:
+        return event_handler("doorbell_self_check", payload)
     if path == "/ui/test/pushover" and event_handler:
         return event_handler("pushover_test", {"title": "Viper Core Test", "message": "Viper Core Pushover is working."})
     if path == "/ui/broadcast" and event_handler:
@@ -720,6 +725,12 @@ def _ui_action(path, payload, control_handler, event_handler):
         return event_handler("desktop_recovery", {"action": "restart_rim"})
     if path == "/ui/desktop/reboot" and event_handler:
         return event_handler("desktop_recovery", {"action": "reboot"})
+    if path == "/ui/desktop/restart-jaws" and event_handler:
+        return event_handler("desktop_recovery", {"action": "restart_jaws"})
+    if path == "/ui/desktop/close-jaws" and event_handler:
+        return event_handler("desktop_recovery", {"action": "close_jaws"})
+    if path == "/ui/desktop/start-jaws" and event_handler:
+        return event_handler("desktop_recovery", {"action": "start_jaws"})
     return None
 
 

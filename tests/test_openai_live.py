@@ -18,6 +18,11 @@ def test_live_uses_native_video_model_and_openai_voice():
     assert 'back door' in payload['session']['instructions']
     focused = openai_live.session_payload('offer', 'cedar', 'front', focus='people_packages')
     assert 'Ignore passing cars' in focused['session']['instructions']
+    detailed = openai_live.session_payload('offer', 'marin', 'front', focus='detailed_blind')
+    assert 'how many people are there' in detailed['session']['instructions']
+    assert 'summarize what they mean naturally' in detailed['session']['instructions']
+    custom = openai_live.session_payload('offer', 'marin', 'front', focus='custom', custom_prompt='Count every dog and delivery truck.')
+    assert 'Count every dog and delivery truck.' in custom['session']['instructions']
     with pytest.raises(ValueError):
         openai_live.session_payload('offer', 'unknown', 'front')
 
@@ -200,3 +205,66 @@ def test_pc_worker_unavailable_falls_back_cleanly_to_green(monkeypatch):
     )
     assert result['openai_close_confirmed'] is True
     assert 'green_fallback' in state['last_stage']
+
+
+def test_best_frame_snapshot_scoring_prefers_sharp_active_frame():
+    from PIL import Image, ImageDraw
+    from types import SimpleNamespace
+
+    flat = Image.new('RGB', (320, 180), (40, 40, 40))
+    active = Image.new('RGB', (320, 180), (40, 40, 40))
+    draw = ImageDraw.Draw(active)
+    draw.rectangle([90, 30, 220, 170], fill=(220, 220, 220), outline=(255, 255, 255), width=4)
+
+    flat_frame = SimpleNamespace(to_image=lambda: flat)
+    active_frame = SimpleNamespace(to_image=lambda: active)
+
+    score_flat, baseline = openai_live._score_snapshot_frame(flat_frame, None, has_speech=False)
+    score_active, _ = openai_live._score_snapshot_frame(active_frame, baseline, has_speech=True)
+    assert score_active > score_flat
+    assert openai_live._encode_frame_jpeg_b64(active_frame)
+
+
+def test_session_payload_mentions_doorbell_microphone_one_way_narration():
+    payload = openai_live.session_payload('offer', 'marin', 'back')
+    instructions = payload['session']['instructions']
+    assert 'hear the doorbell microphone' in instructions
+    assert 'never speak to or reply to anyone at the door' in instructions
+
+
+def test_streaming_turn_player_waits_for_sonos_stopped_before_next_turn(monkeypatch):
+    import queue
+    from types import SimpleNamespace
+    from viper_core import events, live
+
+    class FakeStream:
+        def __init__(self, turn_id):
+            self.turn_id = turn_id
+            self.turn_num = 1
+        def wait_for_audio(self, timeout=4.0): return True
+        def wait_until_finished(self, timeout=15.0): return True
+        def duration_seconds(self): return 1.0
+
+    played = []
+    states = iter(['PLAYING', 'PLAYING', 'STOPPED'])
+    monkeypatch.setattr(events, '_play_sonos_url', lambda host, url, **_kw: played.append((host, url)))
+    monkeypatch.setattr(events, '_sonos_transport_state', lambda host, timeout=2: next(states, 'STOPPED'))
+    monkeypatch.setattr(live, '_speaker_media_base_url', lambda _cfg: 'http://192.168.4.36:8099')
+    monkeypatch.setattr(live, '_update_live_session', lambda *_a, **_kw: None)
+    monkeypatch.setattr(live.time, 'sleep', lambda _s: None)
+
+    control = SimpleNamespace(
+        speaker_targets=lambda _scope: {'sonos': ['192.168.4.34'], 'ha': []},
+        is_muted=lambda: False,
+    )
+    player = live._StreamingTurnSpeakerPlayer(None, control, SimpleNamespace(), False, queue.Queue(), 'sess-q')
+    s1 = FakeStream('sess-q-t1')
+    s1.turn_num = 1
+    s2 = FakeStream('sess-q-t2')
+    s2.turn_num = 2
+    player._dispatch_turn(s1)
+    player._dispatch_turn(s2)
+    player.close()
+    assert len(played) == 2
+    assert played[0][1].endswith('sess-q-t1.mp3')
+    assert played[1][1].endswith('sess-q-t2.mp3')

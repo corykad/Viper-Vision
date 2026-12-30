@@ -26,8 +26,9 @@ $cfg = @{
     auth_token = $authToken
     ha_url = "ws://192.168.4.36:8123/api/websocket"
     ha_token = $haToken
-    video_fps = 15.0
+    video_fps = 10.0
     video_max_width = 1920
+    enhance_video = $true
 } | ConvertTo-Json -Depth 3
 
 Set-Content -Path $cfgPath -Value $cfg -Encoding utf8

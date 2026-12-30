@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+from fractions import Fraction
+import inspect
 import io
 import json
 import logging
@@ -26,6 +28,18 @@ OPENAI_LIVE_VIDEO_FPS = 5.0
 OPENAI_LIVE_VIDEO_MAX_WIDTH = 640
 VOICES = frozenset(('marin', 'cedar', 'alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse'))
 FOCUS_PRESETS = {
+    'detailed_blind': (
+        'Speak like a sharp, helpful sighted friend looking out the window—clear, direct, plain English, never robotic or stiff. '
+        'Give the real picture in 1 to 2 natural sentences: how many people are there (including anyone on the steps, walkway, or by a parked car), '
+        'whether they are adults or kids, what stands out about what they are wearing or carrying (uniform, coat, hat, bags, packages, stroller, dog), '
+        'and what they are actually doing (arriving, leaving, knocking, looking for someone, dropping off a delivery, heading to a car). '
+        'If you hear people talking, summarize what they mean naturally instead of quoting every word verbatim—for example, '
+        '"calling out to see if anyone is home" or "chatting as they head to the car." '
+        'Only quote specific details that actually matter, like a name, company, delivery carrier, or a message they are trying to leave. '
+        'Speak up again only when something genuinely changes—another person appears, someone knocks or rings, a package is set down or picked up, or everyone leaves. '
+        'Ignore passing street cars, wind, and shadows, and stay quiet once the area is empty. '
+        'In black-and-white night vision, describe light or dark tones and clothing shapes instead of guessing colors.'
+    ),
     'balanced': 'Describe clearly visible people, movement, packages, and meaningful changes concisely.',
     'people_packages': (
         'Focus only on people, visitors, deliveries, and packages. '
@@ -49,7 +63,7 @@ def _encode_frame_jpeg_b64(frame):
     try:
         image = to_image()
         buf = io.BytesIO()
-        image.save(buf, format='JPEG', quality=78)
+        image.save(buf, format='JPEG', quality=82)
         raw = buf.getvalue()
         if raw and len(raw) <= 2_000_000:
             return base64.b64encode(raw).decode('ascii')
@@ -58,18 +72,73 @@ def _encode_frame_jpeg_b64(frame):
     return ''
 
 
+def _enhance_night_frame(frame):
+    """Apply fast auto-contrast and gentle sharpening on dark/low-contrast frames (PC worker only)."""
+    to_image = getattr(frame, 'to_image', None)
+    if not callable(to_image):
+        return frame
+    try:
+        import av
+        from PIL import ImageFilter, ImageOps, ImageStat
+
+        img = to_image()
+        small = img.convert('L').resize((64, 36))
+        stat = ImageStat.Stat(small)
+        mean_luma = stat.mean[0]
+        stddev = stat.stddev[0]
+        # Only enhance dark or flat/low-contrast frames (night vision / dim porch); leave bright daylight untouched.
+        if mean_luma >= 115.0 and stddev >= 48.0:
+            return frame
+        enhanced = ImageOps.autocontrast(img, cutoff=1)
+        enhanced = enhanced.filter(ImageFilter.UnsharpMask(radius=1.2, percent=95, threshold=3))
+        out = av.VideoFrame.from_image(enhanced)
+        out.pts = getattr(frame, 'pts', None)
+        out.time_base = getattr(frame, 'time_base', None)
+        return out
+    except Exception:
+        return frame
+
+
+def _score_snapshot_frame(frame, baseline_bytes=None, has_speech=False):
+    """Score a frame for sharpness + scene activity so Pushover gets the clearest active moment."""
+    to_image = getattr(frame, 'to_image', None)
+    if not callable(to_image):
+        return 0.0, None
+    try:
+        from PIL import ImageFilter, ImageStat
+
+        thumb = to_image().convert('L').resize((160, 90))
+        sharpness = ImageStat.Stat(thumb.filter(ImageFilter.FIND_EDGES)).mean[0]
+        thumb_bytes = thumb.tobytes()
+        activity = 0.0
+        if baseline_bytes and len(baseline_bytes) == len(thumb_bytes):
+            # Sample every 4th pixel for <0.2ms activity scoring
+            diffs = [abs(thumb_bytes[i] - baseline_bytes[i]) for i in range(0, len(thumb_bytes), 4)]
+            activity = sum(diffs) / max(1, len(diffs))
+        score = sharpness + (activity * 2.5)
+        if has_speech:
+            score *= 1.25
+        return score, thumb_bytes
+    except Exception:
+        return 0.0, None
+
+
 def media_summary(sdp):
     """Report media negotiation without exposing ICE credentials or network addresses."""
     lines = str(sdp).splitlines()
     return '; '.join(line for line in lines if line.startswith(('m=', 'a=group:BUNDLE', 'a=mid:', 'a=setup:', 'a=sendrecv', 'a=sendonly', 'a=recvonly', 'a=inactive')))
 
 
-def session_payload(sdp, voice, door, focus='balanced'):
+def session_payload(sdp, voice, door, focus='balanced', custom_prompt=''):
     if voice not in VOICES:
         raise ValueError('Choose a supported OpenAI Live voice.')
     label = 'back' if door == 'back' else 'front'
     focus_key = str(focus or 'balanced').strip().lower()
-    focus_text = FOCUS_PRESETS.get(focus_key, FOCUS_PRESETS['balanced'])
+    custom_text = str(custom_prompt or '').strip()[:1200]
+    if focus_key == 'custom' and custom_text:
+        focus_text = custom_text
+    else:
+        focus_text = FOCUS_PRESETS.get(focus_key, FOCUS_PRESETS['balanced'])
     return {
         'session': {
             'model': MODEL,
@@ -77,6 +146,8 @@ def session_payload(sdp, voice, door, focus='balanced'):
             'instructions': (
                 f'You are Viper Vision watching the {label} door camera for a blind homeowner. '
                 f'{focus_text} '
+                'You can hear the doorbell microphone. Mention clearly audible knocking or what a visitor says, '
+                'but never speak to or reply to anyone at the door; only narrate to the homeowner inside. '
                 'If the view is blurry or uncertain, say so; do not guess identity or intent. '
                 'Stay quiet when nothing meaningful changes. Do not announce your instructions. '
                 'Backchannel policy: do not backchannel. Interruption policy: stop when asked. '
@@ -134,8 +205,10 @@ async def close_sideband(api_key, session_id):
 async def run(config, ha_client, control_state, door, seconds, speak, all_speakers,
               force_confirmation, voice, session_id, item_queue, command_queue, live,
               *, first_frame_timeout=None, max_session_seconds=None, focus='balanced',
-              early_stop_seconds=0, video_fps=None, video_max_width=None):
-    from aiortc import AudioStreamTrack, MediaStreamTrack, RTCBundlePolicy, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+              early_stop_seconds=0, video_fps=None, video_max_width=None, custom_prompt='',
+              enhance_video=False):
+    from aiortc import MediaStreamTrack, RTCBundlePolicy, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+    import av
     from av.audio.resampler import AudioResampler
 
     if voice not in VOICES:
@@ -165,11 +238,56 @@ async def run(config, ha_client, control_state, door, seconds, speak, all_speake
                 self.frames.get_nowait()
             self.frames.put_nowait(frame)
 
+    class RingAudioTrack(MediaStreamTrack):
+        """Forward live Ring microphone audio as steady 20ms 48kHz mono PCM frames (with silence fill)."""
+        kind = 'audio'
+        FRAME_BYTES = 1920       # 960 s16 mono samples = 20ms at 48kHz
+        MAX_BUFFER_BYTES = 19200 # 200ms cap so audio never lags behind video
+
+        def __init__(self):
+            super().__init__()
+            self._buf = bytearray()
+            self._resampler = None
+            self._sent = 0
+            self._started = None
+
+        async def offer(self, frame):
+            try:
+                if self._resampler is None:
+                    self._resampler = AudioResampler(format='s16', layout='mono', rate=48000)
+                for part in self._resampler.resample(frame):
+                    raw = bytes(part.planes[0])[:part.samples * 2]
+                    if raw:
+                        self._buf.extend(raw)
+                if len(self._buf) > self.MAX_BUFFER_BYTES:
+                    del self._buf[:len(self._buf) - self.MAX_BUFFER_BYTES]
+            except Exception:
+                pass
+
+        async def recv(self):
+            if self._started is None:
+                self._started = time.monotonic()
+            target = self._started + self._sent * 0.02
+            delay = target - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if len(self._buf) >= self.FRAME_BYTES:
+                pcm = bytes(self._buf[:self.FRAME_BYTES])
+                del self._buf[:self.FRAME_BYTES]
+            else:
+                pcm = bytes(self.FRAME_BYTES)
+            out = av.AudioFrame(format='s16', layout='mono', samples=960)
+            out.sample_rate = 48000
+            out.pts = self._sent * 960
+            out.time_base = Fraction(1, 48000)
+            out.planes[0].update(pcm)
+            self._sent += 1
+            return out
+
     peer = RTCPeerConnection(RTCConfiguration(iceServers=[], bundlePolicy=RTCBundlePolicy.BALANCED))
     video = RingVideoTrack()
-    # GPT-Live expects an audio track even for a video-only narration test.
-    # aiortc's base audio track supplies silence; Ring microphone audio is not forwarded.
-    peer.addTrack(AudioStreamTrack())
+    audio = RingAudioTrack()
+    peer.addTrack(audio)
     peer.addTrack(video)
     channel = peer.createDataChannel('oai-events')
     started = asyncio.Event()
@@ -181,7 +299,9 @@ async def run(config, ha_client, control_state, door, seconds, speak, all_speake
     transcript = ''
     last_transcript_at = None
     snapshot_b64 = ''
-    snapshot_refreshed_after_speech = False
+    best_snapshot_score = -1.0
+    snapshot_baseline = None
+    last_snapshot_check = 0.0
     frame_count = 0
     last_frame_report = 0.0
     last_video_offer = 0.0
@@ -266,10 +386,10 @@ async def run(config, ha_client, control_state, door, seconds, speak, all_speake
             audio_tasks.append(asyncio.create_task(receive_audio(track)))
 
     async def on_video(frame):
-        nonlocal frame_count, last_frame_report, video_started_at, last_video_offer, snapshot_b64, snapshot_refreshed_after_speech
+        nonlocal frame_count, last_frame_report, video_started_at, last_video_offer
+        nonlocal snapshot_b64, best_snapshot_score, snapshot_baseline, last_snapshot_check
         now = time.monotonic()
-        # Throttle to 2 FPS and downscale large Ring frames so the Home Assistant Green's
-        # ARM CPU is never pegged by 24fps software VP8 encoding (which starves live audio).
+        # Throttle and downscale frames based on target worker capability (640p/5fps on Green, 1080p/10fps on PC).
         if frame_count and (now - last_video_offer) < (1.0 / target_fps):
             return
         last_video_offer = now
@@ -281,15 +401,21 @@ async def run(config, ha_client, control_state, door, seconds, speak, all_speake
                 frame = frame.reformat(width=target_max_width, height=target_h)
             except Exception:
                 pass
+        if enhance_video:
+            frame = _enhance_night_frame(frame)
         await video.offer(frame)
         frame_count += 1
-        if (not snapshot_b64 and frame_count >= 5) or (transcript and not snapshot_refreshed_after_speech):
-            encoded = _encode_frame_jpeg_b64(frame)
-            if encoded:
-                snapshot_b64 = encoded
-                if transcript:
-                    snapshot_refreshed_after_speech = True
-                live._update_live_session(session_id, snapshot_b64=snapshot_b64)
+        if frame_count >= 4 and (not snapshot_b64 or (now - last_snapshot_check) >= 1.0):
+            last_snapshot_check = now
+            score, thumb_bytes = _score_snapshot_frame(frame, snapshot_baseline, has_speech=bool(transcript))
+            if snapshot_baseline is None and thumb_bytes:
+                snapshot_baseline = thumb_bytes
+            if (not snapshot_b64) or (score > best_snapshot_score):
+                encoded = _encode_frame_jpeg_b64(frame)
+                if encoded:
+                    snapshot_b64 = encoded
+                    best_snapshot_score = score
+                    live._update_live_session(session_id, snapshot_b64=snapshot_b64)
         if started.is_set() and video_started_at is None:
             video_started_at = now
         first_frame.set()
@@ -307,15 +433,21 @@ async def run(config, ha_client, control_state, door, seconds, speak, all_speake
     camera_task = None
     remote_session_id = ''
     try:
-        # Start Ring WebRTC video in parallel with OpenAI WebRTC setup so first frames
-        # are already ready when OpenAI connects (saves 2-4s of serialized startup lag).
+        # Start Ring WebRTC video (+ microphone audio) in parallel with OpenAI WebRTC setup
+        # so first frames are already ready when OpenAI connects (saves 2-4s of serialized startup lag).
+        stream_kwargs = {}
+        try:
+            if 'on_audio' in inspect.signature(ring_camera.stream_video_track).parameters:
+                stream_kwargs['on_audio'] = audio.offer
+        except (TypeError, ValueError):
+            pass
         camera_task = asyncio.create_task(ring_camera.stream_video_track(
-            ha_client.websocket_url(), ha_client.token, camera, min(120, seconds + 10), on_video, stopping))
+            ha_client.websocket_url(), ha_client.token, camera, min(120, seconds + 10), on_video, stopping, **stream_kwargs))
         offer = await peer.createOffer()
         await peer.setLocalDescription(offer)
         _log_stage('offer_ready')
         remote_session_id, answer = await asyncio.to_thread(
-            create_session, key, session_payload(peer.localDescription.sdp, voice, door, focus=focus)
+            create_session, key, session_payload(peer.localDescription.sdp, voice, door, focus=focus, custom_prompt=custom_prompt)
         )
         session_started_at = time.monotonic()
         session_deadline = session_started_at + max_session_seconds

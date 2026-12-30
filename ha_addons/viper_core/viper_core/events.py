@@ -508,7 +508,7 @@ class EventProcessor:
         feature = feature_for_event(event_type)
         if feature and self.control_state and not self.control_state.feature_enabled(feature):
             return self._record(event_type, {}, True, "Event ignored because this feature is disabled.")
-        if event_type in {"doorbell", "doorbell_video", "doorbell_live_update", "live_audio_relay_test", "ring_talk_probe", "ring_agent_test", "ring_conversation_test", "ring_stt_compare", "ring_reply_benchmark", "ring_eleven_agent_setup", "ring_eleven_agent_probe", "ring_eleven_agent_test", "fridge", "vacuum", "ice_maker", "hvac", "broadcast", "chime", "pushover_test", "voice_test", "voice_stream_test"}:
+        if event_type in {"doorbell", "doorbell_video", "doorbell_live_update", "live_audio_relay_test", "ring_talk_probe", "ring_agent_test", "ring_conversation_test", "ring_stt_compare", "ring_reply_benchmark", "ring_eleven_agent_setup", "ring_eleven_agent_probe", "ring_eleven_agent_test", "fridge", "vacuum", "ice_maker", "hvac", "broadcast", "chime", "desktop_recovery", "doorbell_self_check", "pushover_test", "voice_test", "voice_stream_test"}:
             return getattr(self, f"_handle_{event_type}")(payload)
         return self._record(event_type, payload, False, f"Unknown Viper Core event type: {event_type}")
 
@@ -958,22 +958,129 @@ class EventProcessor:
             return self._record("chime", payload, False, f"Chime {filename} could not be played by any enabled speaker.")
         return self._record("chime", payload, True, f"Tested chime {filename}.")
 
+    def _handle_doorbell_self_check(self, payload):
+        from datetime import datetime, timezone
+
+        issues = []
+        notes = []
+        effective_config = self.control_state.effective_config(self.config) if self.control_state else self.config
+        public = self.control_state.public_state(include_messages=False) if self.control_state else {}
+        settings = public.get("settings") or {}
+
+        if not self.ha or not self.ha.available():
+            issues.append("Home Assistant API is unavailable.")
+            states_by_id = {}
+        else:
+            try:
+                raw_states = self.ha.get_states() or []
+                states_by_id = {item.get("entity_id"): item for item in raw_states if isinstance(item, dict) and item.get("entity_id")}
+                notes.append("Home Assistant API connected.")
+            except Exception as exc:
+                issues.append(f"Could not read Home Assistant entities: {exc}")
+                states_by_id = {}
+
+        if not public.get("armed", True):
+            notes.append("Viper is currently disarmed (automatic motion alerts paused).")
+        if public.get("global_mute"):
+            notes.append("Global mute is ON (speaker audio paused).")
+
+        now_ts = time.time()
+        doors = ["front"] + (["back"] if settings.get("back_door_enabled", True) else [])
+        for door in doors:
+            label = _door_label(door)
+            cam_id = str(settings.get(f"{door}_door_camera_entity") or "").strip()
+            if not cam_id:
+                issues.append(f"{label}: no Ring camera selected.")
+            else:
+                cam_state = states_by_id.get(cam_id)
+                if not cam_state or cam_state.get("state") in {None, "unavailable", "unknown"}:
+                    issues.append(f"{label}: camera {cam_id} is unavailable.")
+                else:
+                    notes.append(f"{label} camera OK ({cam_state.get('state')}).")
+
+            for bat_id in (f"sensor.{door}_door_battery", f"sensor.{door}_door_battery_2"):
+                bat_state = states_by_id.get(bat_id)
+                if bat_state and bat_state.get("state") not in {None, "unavailable", "unknown"}:
+                    try:
+                        pct = float(bat_state.get("state"))
+                        if pct < 15:
+                            issues.append(f"{label} battery is low ({int(pct)}%).")
+                        else:
+                            notes.append(f"{label} battery {int(pct)}%.")
+                    except (TypeError, ValueError):
+                        pass
+                    break
+
+            motion_id = str(settings.get(f"{door}_door_motion_trigger") or "").strip()
+            motion_mode = str(settings.get(f"{door}_door_motion_mode") or "off").strip().lower()
+            if motion_mode != "off":
+                if not motion_id:
+                    issues.append(f"{label}: motion mode is {motion_mode} but no motion sensor is selected.")
+                else:
+                    m_state = states_by_id.get(motion_id)
+                    if not m_state or m_state.get("state") in {None, "unavailable", "unknown"}:
+                        issues.append(f"{label}: motion sensor {motion_id} is unavailable.")
+                    elif motion_id.startswith("event."):
+                        try:
+                            ev_ts = datetime.fromisoformat(str(m_state.get("state")).replace("Z", "+00:00")).timestamp()
+                            age_days = int((now_ts - ev_ts) / 86400)
+                            if age_days >= 14:
+                                issues.append(
+                                    f"{label}: {motion_id} has not updated in {age_days} days — reload Ring in Home Assistant or switch to a Ring-MQTT binary_sensor."
+                                )
+                        except (ValueError, TypeError):
+                            pass
+
+            ding_id = str(settings.get(f"{door}_door_trigger") or "").strip()
+            if ding_id:
+                d_state = states_by_id.get(ding_id)
+                if not d_state or d_state.get("state") in {None, "unavailable", "unknown"}:
+                    issues.append(f"{label}: button trigger {ding_id} is unavailable.")
+
+        targets = self.control_state.speaker_targets("doorbell") if self.control_state else {"ha": [], "sonos": [], "alexa": []}
+        ha_count = len(targets.get("ha") or [])
+        sonos_count = len(targets.get("sonos") or [])
+        alexa_count = len(targets.get("alexa") or [])
+        if (ha_count + sonos_count) == 0:
+            issues.append("No Home Assistant or Sonos doorbell speakers are enabled.")
+        else:
+            notes.append(f"Doorbell speakers ready: {sonos_count} Sonos, {ha_count} Home Assistant, {alexa_count} Alexa.")
+
+        uses_gpt_live = any(
+            str(settings.get(f"{d}_door_motion_mode") or "").lower() == "gpt_live" for d in doors
+        )
+        if uses_gpt_live and not str(getattr(effective_config, "openai_api_key", "") or "").strip():
+            issues.append("GPT Live motion is selected, but no OpenAI API key is saved.")
+        if str(settings.get("ai_provider") or "").lower() == "gemini" and not str(getattr(effective_config, "gemini_api_key", "") or "").strip():
+            issues.append("Gemini is selected for still photos, but no Gemini API key is saved.")
+        if settings.get("openai_live_pushover_summary_enabled") and not settings.get("pushover_configured"):
+            issues.append("Pushover live summaries are checked, but Pushover keys are not configured.")
+
+        ok = len(issues) == 0
+        if ok:
+            summary = "Setup check passed: " + " ".join(notes)
+        else:
+            summary = f"Setup check found {len(issues)} issue(s): " + " ".join(issues) + (" " + " ".join(notes) if notes else "")
+        return self._record("doorbell_self_check", {"issues": issues, "notes": notes}, ok, summary)
+
     def _handle_desktop_recovery(self, payload):
         action = _clean(payload.get("action"))
-        if action not in {"restart_rim", "reboot"}:
+        actions = {
+            "restart_rim": ("button.restart_rim_on_cory_desktop", "Sent Restart RIM command to Cory Desktop."),
+            "reboot": ("button.reboot_cory_desktop", "Sent forced reboot command to Cory Desktop (restarts in 5 seconds)."),
+            "restart_jaws": ("button.restart_jaws_on_cory_desktop", "Sent Restart JAWS command to Cory Desktop."),
+            "close_jaws": ("button.close_jaws_on_cory_desktop", "Sent Close JAWS command to Cory Desktop."),
+            "start_jaws": ("button.start_jaws_on_cory_desktop", "Sent Start JAWS command to Cory Desktop."),
+        }
+        if action not in actions:
             return self._record("desktop_recovery", payload, False, "Unknown desktop recovery action.")
         if not self.ha or not self.ha.available():
             return self._record("desktop_recovery", payload, False, "Home Assistant is unavailable.")
-        entity_id = "button.restart_rim_on_cory_desktop" if action == "restart_rim" else "button.reboot_cory_desktop"
+        entity_id, message = actions[action]
         try:
             self.ha.call_service("button/press", {"entity_id": entity_id})
         except Exception as exc:
             return self._record("desktop_recovery", payload, False, f"Desktop recovery failed: {exc}")
-        message = (
-            "Sent Restart RIM command to Cory Desktop."
-            if action == "restart_rim"
-            else "Sent forced reboot command to Cory Desktop (restarts in 5 seconds)."
-        )
         return self._record("desktop_recovery", {"action": action, "entity_id": entity_id}, True, message)
 
     def _handle_pushover_test(self, payload):
@@ -1908,6 +2015,44 @@ def _sonos_soap(endpoint, action, body, timeout=8):
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         response.read()
+
+
+def _sonos_transport_state(host, timeout=2):
+    host = str(host or "").strip()
+    if not host:
+        return ""
+    endpoint = f"http://{host}:1400/MediaRenderer/AVTransport/Control"
+    envelope = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+        's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+        "<s:Body>"
+        '<u:GetTransportInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
+        "<InstanceID>0</InstanceID>"
+        "</u:GetTransportInfo>"
+        "</s:Body>"
+        "</s:Envelope>"
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        endpoint,
+        data=envelope,
+        method="POST",
+        headers={
+            "Content-Type": 'text/xml; charset="utf-8"',
+            "SOAPACTION": '"urn:schemas-upnp-org:service:AVTransport:1#GetTransportInfo"',
+        },
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        xml_text = response.read().decode("utf-8", errors="ignore")
+    marker = "<CurrentTransportState>"
+    start = xml_text.find(marker)
+    if start < 0:
+        return ""
+    start += len(marker)
+    end = xml_text.find("</CurrentTransportState>", start)
+    if end < 0:
+        return ""
+    return xml_text[start:end].strip().upper()
 
 
 def _in_quiet_hours(start_hour, end_hour, now_hour=None):

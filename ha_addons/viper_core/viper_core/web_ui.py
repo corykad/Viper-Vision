@@ -92,9 +92,12 @@ def render_page(state, page="dashboard"):
                 + "</div>",
             ]),
             _section("At A Glance", [_dashboard_summary(state)]),
-            _section("Desktop Remote Recovery (RIM)", [
-                '<p class="hint">Recover Remote Incident Manager on Cory Desktop over Tailscale. Try Restart RIM first so your open apps stay running; Reboot forces all apps closed and restarts Windows.</p>',
+            _section("Desktop Remote Recovery (RIM & JAWS)", [
+                '<p class="hint">Recover JAWS or Remote Incident Manager on Cory Desktop over Tailscale. Try Restart JAWS or Restart RIM first so your open apps stay running; Reboot forces all apps closed and restarts Windows.</p>',
                 '<div class="actions">'
+                + _post_button("ui/desktop/restart-jaws", "", "", "Restart JAWS on Cory Desktop")
+                + _post_button("ui/desktop/close-jaws", "", "", "Close JAWS on Cory Desktop")
+                + _post_button("ui/desktop/start-jaws", "", "", "Start JAWS on Cory Desktop")
                 + _post_button("ui/desktop/restart-rim", "", "", "Restart RIM on Cory Desktop")
                 + _post_button("ui/desktop/reboot", "", "", "Reboot Cory Desktop (Force)")
                 + "</div>",
@@ -396,10 +399,14 @@ async function loadElevenLabsVoices(force) {{
 function updateDoorbellPromptOptions() {{
   const style = document.querySelector('[name="ai_style_default"]');
   const custom = document.querySelector('[data-ai-custom-default]');
-  if (!style || !custom) {{
-    return;
+  if (style && custom) {{
+    custom.hidden = style.value !== 'custom';
   }}
-  custom.hidden = style.value !== 'custom';
+  const gptStyle = document.querySelector('[name="openai_live_focus"]');
+  const gptCustom = document.querySelector('[data-gpt-live-custom]');
+  if (gptStyle && gptCustom) {{
+    gptCustom.hidden = gptStyle.value !== 'custom';
+  }}
 }}
 function updateDoorbellModeOptions() {{
   const mode = document.querySelector('[name="doorbell_video_mode"]')?.value || 'fast';
@@ -858,7 +865,7 @@ document.addEventListener('change', function (event) {{
   if (event.target && event.target.matches('[name="tts_engine"]')) {{
     updateVoiceEngineOptions();
   }}
-  if (event.target && event.target.matches('[name="ai_style_default"]')) {{
+  if (event.target && event.target.matches('[name="ai_style_default"], [name="openai_live_focus"]')) {{
     updateDoorbellPromptOptions();
   }}
   if (event.target && event.target.matches('[name="doorbell_video_mode"], [name="ai_provider"]')) {{
@@ -1646,13 +1653,17 @@ def _doorbell_motion_form(settings):
     gpt_cooldown = settings.get("openai_live_motion_cooldown_seconds", 90)
     pushover_summary_checked = " checked" if settings.get("openai_live_pushover_summary_enabled") else ""
     gpt_focus = str(settings.get("openai_live_focus") or "balanced").strip().lower()
+    gpt_custom_prompt = str(settings.get("openai_live_custom_prompt") or "")
+    gpt_custom_hidden = "" if gpt_focus == "custom" else " hidden"
     gpt_focus_options = "".join(
         f'<option value="{_e(val)}"{" selected" if val == gpt_focus else ""}>{_e(text)}</option>'
         for val, text in (
+            ("detailed_blind", "Detailed & Clear (Recommended) — counts everyone, clothing, items, and real changes"),
             ("balanced", "Balanced — people, packages, and clear changes"),
             ("people_packages", "People & packages only — ignore cars, wind, and shadows"),
             ("deliveries", "Deliveries — drivers and where packages are placed"),
             ("security", "Security — approaching visitors, clothing, and direction"),
+            ("custom", "Custom"),
         )
     )
     early_stop = int(settings.get("openai_live_early_stop_seconds") or 0)
@@ -1701,8 +1712,12 @@ def _doorbell_motion_form(settings):
 <select id="openai_live_motion_seconds" name="openai_live_motion_seconds">{gpt_duration_options}</select>
 <label for="openai_live_early_stop_seconds">Smart early-stop (save OpenAI credits when quiet)</label>
 <select id="openai_live_early_stop_seconds" name="openai_live_early_stop_seconds">{early_stop_options}</select>
-<label for="openai_live_focus">What GPT Live should focus on</label>
+<label for="openai_live_focus">GPT Live Prompt Style</label>
 <select id="openai_live_focus" name="openai_live_focus">{gpt_focus_options}</select>
+<div data-gpt-live-custom{gpt_custom_hidden}>
+<label for="openai_live_custom_prompt">GPT Live Custom Prompt</label>
+<textarea id="openai_live_custom_prompt" name="openai_live_custom_prompt" rows="5" placeholder="Describe what GPT Live should pay attention to and how detailed to be.">{_e(gpt_custom_prompt)}</textarea>
+</div>
 <label for="openai_live_motion_voice">GPT Live motion voice (OpenAI only)</label>
 <select id="openai_live_motion_voice" name="openai_live_motion_voice">{gpt_voice_options}</select>
 <label for="openai_live_motion_cooldown_seconds">GPT Live motion cooldown, seconds (per door)</label>
@@ -1882,6 +1897,7 @@ def _doorbell_test_buttons(settings=None):
     back_button = _post_button("ui/test/doorbell/back", "", "", "Test Back Normal Flow") if (settings or {}).get("back_door_enabled", True) else ""
     return (
         '<div class="actions">'
+        + _post_button("ui/doorbell/self-check", "", "", "Check My Setup")
         + _post_button("ui/test/doorbell/front", "", "", "Test Front Normal Flow")
         + back_button
         + _post_button("ui/test/live-audio-relay", "", "", "Test Live Speaker Stream (No AI Cost)")
